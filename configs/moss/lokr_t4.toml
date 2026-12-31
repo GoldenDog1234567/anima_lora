@@ -1,0 +1,9 @@
+# Colab only: layer over lokr_character.toml or lokr_style.toml with moss_t4.patch.
+# T4 uses scaled FP16 gradients and PyTorch SDPA, not the BF16-backward FA2 path.
+block_dtype = "fp16"
+stream = "fp32"
+compile = false
+grad_checkpointing = true
+blocks_to_swap = -1
+swap_h2d_only = false
+preload_limit_gb = 0.0

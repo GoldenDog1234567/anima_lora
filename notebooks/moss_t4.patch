@@ -1,0 +1,1728 @@
+diff --git a/library/downloads.py b/library/downloads.py
+--- a/library/downloads.py
++++ b/library/downloads.py
+@@ -95,14 +95,18 @@
+
+
+ # MOSS-Image (OpenMOSS, Apache-2.0) — not Anima; the ``library/moss/`` line.
+-# One diffusers folder per variant under ``models/moss_image/``. SFT is a fine-tune
+-# of Base with identical TE / VAE / tokenizer, so the SFT pack is its DiT
+-# alone and ``library/moss/loader.py`` always reads those three from Base.
++# One diffusers folder per variant under ``models/moss_image/``. SFT and Heal
++# reuse Base's TE / VAE / tokenizer; their packs provide the alternative DiTs.
+ MOSS_DIR = "moss_image"
+-MOSS_VARIANT_DIRS = {"base": "MOSS-Image-Base", "sft": "MOSS-Image-SFT"}
++MOSS_VARIANT_DIRS = {
++    "base": "MOSS-Image-Base",
++    "sft": "MOSS-Image-SFT",
++    "heal": "MOSS-Image-heal",
++}
+ MOSS_REPOS = {
+     "base": "OpenMOSS-Team/MOSS-Image-Base",
+     "sft": "OpenMOSS-Team/MOSS-Image-SFT",
++    "heal": "KBlueLeaf/MOSS-Image-heal",
+ }
+ _MOSS_DIT_SHARDS = 3
+ _MOSS_TE_SHARDS = 4
+@@ -141,8 +145,7 @@
+
+
+ def default_moss_dir() -> Path:
+-    """``<models_dir>/moss_image`` — holds ``MOSS-Image-Base/`` and
+-    ``MOSS-Image-SFT/``; ``library/moss/requests.py`` resolves variants under it."""
++    """``<models_dir>/moss_image``, the parent of the MOSS variant folders."""
+     return models_dir() / MOSS_DIR
+
+
+@@ -215,6 +218,12 @@
+         "moss-sft",
+         "MOSS-Image SFT",
+         "MOSS-Image-SFT's DiT alone (~10 GB); it reuses the Base pack's text "
++        "encoder, VAE and tokenizer.",
++    ),
++    Pack(
++        "moss-heal",
++        "MOSS-Image Heal",
++        "KBlueLeaf's healed DiT (~10 GB); it reuses the Base pack's text "
+         "encoder, VAE and tokenizer.",
+     ),
+     Pack(
+@@ -334,7 +343,7 @@
+                     for i in range(1, _MOSS_TE_SHARDS + 1)
+                 ),
+             ),
+-            f"{used} · TE caching and prompt encoding (Base and SFT)",
++            f"{used} · TE caching and prompt encoding (all variants)",
+             notes="~16.8 GB bf16, layer-offloaded onto the card.",
+         ),
+         _moss_row(
+@@ -342,7 +351,7 @@
+             "vae",
+             "FLUX.2 VAE (MOSS)",
+             ("config.json", "diffusion_pytorch_model.safetensors"),
+-            f"{used} · latent caching and decoding (Base and SFT)",
++            f"{used} · latent caching and decoding (all variants)",
+         ),
+         _moss_row(
+             "base",
+@@ -410,6 +419,14 @@
+             "MOSS-Image SFT DiT (5B)",
+             dit,
+             f"{used} · --model sft",
++            notes="~10.2 GB bf16. TE / VAE / tokenizer come from the Base pack.",
++        ),
++        _moss_row(
++            "heal",
++            "transformer",
++            "MOSS-Image Heal DiT (5B)",
++            dit,
++            f"{used} · --model heal",
+             notes="~10.2 GB bf16. TE / VAE / tokenizer come from the Base pack.",
+         ),
+     )
+diff --git a/library/int8/linear.py b/library/int8/linear.py
+--- a/library/int8/linear.py
++++ b/library/int8/linear.py
+@@ -34,6 +34,7 @@
+ from library.runtime.fp16_linear import proj_grad16
+ from library.int8.stream import WqtStream
+ from library.int8.convrot import INT8_MAX, rotate, row_scale
++from library.runtime.device import is_pre_ampere_cuda
+
+ GROUP = 256
+ MODES = ("fwd", "full", "infer")
+@@ -48,6 +49,11 @@
+
+
+ _fp32_division: bool | None = None
++
++
++def _output_dtype(x: torch.Tensor) -> torch.dtype:
++    # Consumers (attention and the adapter GEMMs) need a native half dtype.
++    return torch.float16 if is_pre_ampere_cuda(x.device) else torch.bfloat16
+
+
+ def kernel_divides_fp32() -> bool:
+@@ -64,7 +70,8 @@
+             g = torch.Generator(device="cuda").manual_seed(0)
+
+             def same(k):
+-                x = torch.randn(64, k, device="cuda", generator=g).bfloat16()
++                x = torch.randn(64, k, device="cuda", generator=g)
++                x = x.to(_output_dtype(x))
+                 wq = torch.randint(
+                     -127, 128, (256, k), device="cuda", generator=g, dtype=torch.int8
+                 )
+@@ -75,7 +82,7 @@
+                         a,
+                         wq,
+                         s,
+-                        out_dtype=torch.bfloat16,
++                        out_dtype=_output_dtype(x),
+                         convrot=True,
+                         convrot_groupsize=GROUP,
+                     )
+@@ -94,14 +101,15 @@
+
+ @torch.library.custom_op("int8_train::mm", mutates_args=())
+ def int8_mm(x: torch.Tensor, wq: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+-    """``x (…, K) @ dequant(wq)ᵀ`` → bf16 ``(…, N)``. A stock kernel rounds around its
+-    activation division to ``x``'s dtype (:func:`kernel_divides_fp32`): the forward then
+-    passes fp32, and the backward's bf16 ``dY`` takes that rounding."""
++    """``x (…, K) @ dequant(wq)ᵀ`` → ``(…, N)`` in the device's native half dtype.
++    A stock kernel rounds around its activation division to ``x``'s dtype
++    (:func:`kernel_divides_fp32`): the forward then passes fp32, and the backward's
++    half-precision ``dY`` takes that rounding."""
+     y = comfy_kitchen.int8_linear(
+         x.reshape(-1, x.shape[-1]),
+         wq,
+         s,
+-        out_dtype=torch.bfloat16,
++        out_dtype=_output_dtype(x),
+         convrot=True,
+         convrot_groupsize=GROUP,
+     )
+@@ -110,7 +118,7 @@
+
+ @int8_mm.register_fake
+ def _(x, wq, s):
+-    return x.new_empty((*x.shape[:-1], wq.shape[0]), dtype=torch.bfloat16)
++    return x.new_empty((*x.shape[:-1], wq.shape[0]), dtype=_output_dtype(x))
+
+
+ @torch.library.custom_op("int8_train::mm16", mutates_args=())
+@@ -149,7 +157,7 @@
+
+ @linear_full.register_fake
+ def _(x, wq, s, wq_t, s_t):
+-    return x.new_empty((*x.shape[:-1], wq.shape[0]), dtype=torch.bfloat16)
++    return x.new_empty((*x.shape[:-1], wq.shape[0]), dtype=_output_dtype(x))
+
+
+ def _full_setup(ctx, inputs, output):
+@@ -178,7 +186,7 @@
+
+ @linear_fwd.register_fake
+ def _(x, wq, s, w):
+-    return x.new_empty((*x.shape[:-1], wq.shape[0]), dtype=torch.bfloat16)
++    return x.new_empty((*x.shape[:-1], wq.shape[0]), dtype=_output_dtype(x))
+
+
+ def _fwd_setup(ctx, inputs, output):
+@@ -243,7 +251,7 @@
+
+ @dx_stream.register_fake
+ def _(dy, s_t, sid):
+-    return dy.new_empty((*dy.shape[:-1], s_t.shape[0]), dtype=torch.bfloat16)
++    return dy.new_empty((*dy.shape[:-1], s_t.shape[0]), dtype=_output_dtype(dy))
+
+
+ # sid is a tensor: as an int it would be a constant, one graph per block
+@@ -260,7 +268,7 @@
+
+ @linear_stream.register_fake
+ def _(x, wq, s, s_t, sid):
+-    return x.new_empty((*x.shape[:-1], wq.shape[0]), dtype=torch.bfloat16)
++    return x.new_empty((*x.shape[:-1], wq.shape[0]), dtype=_output_dtype(x))
+
+
+ def _stream_setup(ctx, inputs, output):
+@@ -297,6 +305,8 @@
+     if _proj_ok is None:
+         _proj_ok = (
+             torch.cuda.is_available()
++            # The fused adapter projection uses BF16 rank GEMMs.
++            and not is_pre_ampere_cuda("cuda")
+             and hasattr(comfy_kitchen, "quantize_int8_convrot_proj")
+             and os.environ.get("ANIMA_INT8_PROJ", "1") != "0"
+         )
+@@ -347,7 +357,7 @@
+         h = F.linear(rows.to(p.dtype), p)
+     else:
+         q, xs, h = comfy_kitchen.quantize_int8_convrot_proj(rows, p, out_dtype=p.dtype)
+-    y = comfy_kitchen.int8_mm_quantized(q, xs, wq, s, out_dtype=torch.bfloat16)
++    y = comfy_kitchen.int8_mm_quantized(q, xs, wq, s, out_dtype=_output_dtype(x))
+     lead = x.shape[:-1]
+     return y.reshape(*lead, wq.shape[0]), h.reshape(*lead, p.shape[0])
+
+@@ -356,7 +366,7 @@
+ def _(x, wq, s, p, bwd, bwd_s, sid, mode):
+     lead = x.shape[:-1]
+     return (
+-        x.new_empty((*lead, wq.shape[0]), dtype=torch.bfloat16),
++        x.new_empty((*lead, wq.shape[0]), dtype=_output_dtype(x)),
+         x.new_empty((*lead, p.shape[0]), dtype=p.dtype),
+     )
+
+@@ -624,7 +634,8 @@
+             missing = [k for k in ks if k not in keys]
+             if missing:
+                 raise ValueError(f"{path}: no {missing[0]}")
+-            wq = torch.cat([f.get_tensor(k) for k in ks])
++            # Keep MOSS's single-key copies mmap-backed on a 12 GB host.
++            wq = f.get_tensor(ks[0]) if len(ks) == 1 else torch.cat([f.get_tensor(k) for k in ks])
+             s = torch.cat(
+                 [f.get_tensor(k.removesuffix("weight") + "weight_scale") for k in ks]
+             )
+diff --git a/library/moss/caching/images.py b/library/moss/caching/images.py
+--- a/library/moss/caching/images.py
++++ b/library/moss/caching/images.py
+@@ -79,7 +79,7 @@
+     return torch.from_numpy(array).permute(2, 0, 1)[None] / 127.5 - 1.0
+
+
+-def prefetch(items, load, ahead: int = 8, workers: int = 4):
++def prefetch(items, load, ahead: int = 1, workers: int = 1):
+     """Yield ``(item, load(item))`` in order while the next ``ahead`` loads run on
+     ``workers`` threads, so PNG decode and resize overlap the VAE encode."""
+     items = list(items)
+diff --git a/library/moss/dit_int8/base.py b/library/moss/dit_int8/base.py
+--- a/library/moss/dit_int8/base.py
++++ b/library/moss/dit_int8/base.py
+@@ -47,6 +47,7 @@
+ )
+ from library.int8.stream import WqtStream
+ from library.moss.requests import CHANNEL_MEAN, GenerateRequest, TrainRequest
++from library.runtime.device import is_pre_ampere_cuda
+
+ ROUND_TO_NEAREST = "rtn"  # the requests' int8_file, and int8_base_id on a LoRA
+ QKV = ("q", "k", "v")
+@@ -82,15 +83,18 @@
+
+
+ def _empty_weight(mod, dtype: torch.dtype = torch.bfloat16) -> None:
++    device = torch.device("cuda")
++    if dtype == torch.bfloat16 and is_pre_ampere_cuda(device):
++        dtype = torch.float16
+     mod.register_buffer(
+         "weight",
+-        torch.empty(0, dtype=dtype, device=torch.device("cuda")),
++        torch.empty(0, dtype=dtype, device=device),
+         persistent=False,
+     )
+
+
+ def convert_moss_(mod, mode: str, forward_copy=None) -> None:
+-    """``convert_`` on the card. Modes that drop the weight keep an empty bf16
++    """``convert_`` on the card. Modes that drop the weight keep an empty half-precision
+     ``weight`` buffer: the block forward reads ``proj["q"].weight.dtype``."""
+     mod.to(torch.device("cuda"))
+     convert_(mod, mode, forward_copy)
+@@ -194,7 +198,7 @@
+
+ def forward_file(req: TrainRequest | GenerateRequest) -> str:
+     """The file of the forward copies: ``int8_file``, else on Base the catalog's,
+-    fetched on first use; empty = round to nearest (SFT has no file)."""
++    fetched on first use; SFT and Heal default to rounding their own weights."""
+     if req.int8_file == ROUND_TO_NEAREST:
+         return ""
+     if req.int8_file:
+@@ -244,7 +248,9 @@
+     targets = moss_targets(transformer)
+     if copies:
+         check_base(meta, dict(targets))
+-    fp16 = req.block_dtype == "fp16"
++    # FP16 on T4 uses the ordinary INT8 kernels with half I/O and GradScaler.
++    # train_blocks_fp16_ uses BF16 dY and FlashAttention, unavailable on T4.
++    fp16 = req.block_dtype == "fp16" and not is_pre_ampere_cuda("cuda")
+     # the means are Base's
+     means = load_input_means(targets) if fp16 and req.model == "base" else {}
+     convert_blocks_(transformer, "full" if req.int8 == "stream" else req.int8, copies)
+diff --git a/library/moss/loader.py b/library/moss/loader.py
+--- a/library/moss/loader.py
++++ b/library/moss/loader.py
+@@ -27,7 +27,7 @@
+ from library.moss.prompt_tail import with_prompt_tail
+ from library.moss.token_split import with_token_split
+ from library.runtime.device import clean_memory as empty_cache
+-from library.runtime.device import free_vram_gb
++from library.runtime.device import free_vram_gb, is_pre_ampere_cuda
+
+ MAX_SEQUENCE_LENGTH = 4096
+ TE_PRECISIONS = ("bf16", "fp8", "int8")
+@@ -42,8 +42,10 @@
+
+ def _embed_on_cpu(embed: torch.nn.Module, device) -> None:
+     """Look tokens up on the CPU and hand the rows to ``device``."""
++    # Cast the selected rows, not the entire 1.9 GiB memory-mapped vocabulary.
++    dtype = torch.float16 if is_pre_ampere_cuda(device) else embed.weight.dtype
+     embed.register_forward_pre_hook(lambda m, a: (a[0].cpu(),))
+-    embed.register_forward_hook(lambda m, a, o: o.to(device))
++    embed.register_forward_hook(lambda m, a, o: o.to(device=device, dtype=dtype))
+
+
+ def _page_layer(layer: torch.nn.Module, device) -> None:
+@@ -71,14 +73,24 @@
+     as fit in free VRAM minus ``reserve_gb``, stay resident; the rest page in for
+     their own forward. The vision tower stays on the CPU (unused for T2I)."""
+     lm = te.language_model
++    fp16 = is_pre_ampere_cuda(device)
++
++    def convert(t):
++        # Keep the INT8/FP8 weights quantized and the per-tensor scales in fp32.
++        return t.half() if t.dtype == torch.bfloat16 else t
++
+     for name, child in lm.named_children():
+         if name == "embed_tokens":
+             _embed_on_cpu(child, device)
+         elif name != "layers":
++            if fp16:
++                child._apply(convert)
+             child.to(device)
+     budget = free_vram_gb(device.index or 0) - reserve_gb
+     paged = 0
+     for layer in lm.layers:
++        if fp16:
++            layer._apply(convert)
+         size = sum(p.numel() * p.element_size() for p in layer.parameters()) / 1024**3
+         if size <= budget:
+             layer.to(device)
+@@ -105,8 +117,8 @@
+ ):
+     """``(tokenizer, text_encoder)`` on ``device``, layers that do not fit paged in
+     per forward. ``max_tokens`` is the longest prompt the caller will encode (it
+-    sizes the activation reserve). TE and tokenizer are identical between
+-    Base and SFT; Base's are used. ``precision="int8"`` / ``"fp8"`` loads the
++    sizes the activation reserve). All variants use Base's TE and tokenizer.
++    ``precision="int8"`` / ``"fp8"`` loads the
+     catalog's quantized file (``library/moss/fp8.py``, fetched on first use)
+     instead of the bf16 shards; the tokenizer still comes from Base."""
+     from transformers import AutoModel
+@@ -217,7 +229,10 @@
+
+ def load_transformer(model_dir, variant="base", dtype=torch.bfloat16, device=None):
+     tr = MOSSImageTransformer.from_pretrained(
+-        variant_dir(model_dir, variant) / "transformer", torch_dtype=dtype
++        variant_dir(model_dir, variant) / "transformer",
++        torch_dtype=dtype,
++        low_cpu_mem_usage=True,
++        use_safetensors=True,
+     ).eval()
+     return tr.to(device) if device is not None else tr
+
+diff --git a/library/moss/model.py b/library/moss/model.py
+--- a/library/moss/model.py
++++ b/library/moss/model.py
+@@ -52,6 +52,7 @@
+ import inspect
+ import os
+ from contextlib import nullcontext
++from functools import cache
+
+ import torch
+ from diffusers import FlowMatchEulerDiscreteScheduler
+@@ -65,6 +66,7 @@
+ from library.int8 import QKV_TAG
+ from library.lines.adapters import int8_proj_qkv
+ from library.moss.requests import DEFAULT_SHIFT
++from library.runtime.device import is_pre_ampere_cuda
+ from library.runtime.flash16 import FlashAttn16
+
+ try:
+@@ -161,6 +163,7 @@
+         flash_attn_func is not None
+         and x.is_cuda
+         and x.dtype in (torch.float16, torch.bfloat16)
++        and not is_pre_ampere_cuda(x.device)
+     )
+
+
+@@ -251,6 +254,35 @@
+     return out.index_copy(1, rows, attend(q.index_select(1, rows), k, v, mask))
+
+
++_ORIGINAL_ATTENTION = _attention  # probes can replace the module-level function
++
++
++@cache
++def _t4_backend(device):
++    if torch.version.hip is None and torch.cuda.get_device_capability(device) == (7, 5):
++        try:
++            from library.moss import t4_ops
++        except ModuleNotFoundError as exc:
++            if exc.name != "triton":
++                raise
++            return None
++        return t4_ops
++
++
++def _t4_ops(x, dtype):
++    # The Colab preset is eager, one sample, with loss-scaled fp16 projections.
++    if (
++        not torch.compiler.is_compiling()
++        and x.is_cuda
++        and x.dtype == torch.float32
++        and dtype == torch.float16
++        and x.shape[0] == 1
++        and x.numel() > 0
++        and os.environ.get("MOSS_T4_OPS") == "1"
++    ):
++        return _t4_backend(x.device)
++
++
+ class _TextBlock(nn.Module):
+     def __init__(self, dim, ffn_dim, heads):
+         super().__init__()
+@@ -304,6 +336,22 @@
+     s = ref_start
+     main, ref = gate.unbind(1)
+     return torch.cat((y[:, :s] * main[:, None], y[:, s:] * ref[:, None]), 1)
++
++
++def _projection_input(norm, x, scale, shift, ref_start, dtype, ops):
++    if ops is not None:
++        y = ops.modulate(norm, x, scale, shift)
++        if y is not None:
++            return y
++    return _affine(norm(x), scale, shift, ref_start).to(dtype)
++
++
++def _packed_situ(packed, ops):
++    if ops is not None:
++        y = ops.situ(packed)
++        if y is not None:
++            return y
++    return _situ(*packed.chunk(2, -1))
+
+
+ class _Block(nn.Module):
+@@ -429,22 +477,37 @@
+         if ref_export is not None:
+             ref_kv = (*self._ref_export(*ref_export[:3]), ref_export[3])
+         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
+-        y = _affine(self.norm1(x), scale_a, shift_a, ref_start)
+         dtype = self.proj["q"].weight.dtype
+-        y = y.to(dtype)
++        ops = _t4_ops(x, dtype)
++        y = _projection_input(self.norm1, x, scale_a, shift_a, ref_start, dtype, ops)
+         q, k, v = self._qkv(y)
+-        q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
+-        k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
+-        # By keyword and only when set: probes that patch ``_attention`` keep the
+-        # nine-argument call.
+-        gate = {} if ref_gate is None else {"ref_gate": ref_gate}
+-        attn = self._attend(
+-            q, k, v, rope, self.heads, key_mask, ref_start, ref_isolate, ref_kv, **gate
+-        )
++        rotated = None
++        if (
++            ops is not None
++            and _attention is _ORIGINAL_ATTENTION
++            and not kv_out
++            and ref_start is None
++            and ref_kv is None
++            and ref_gate is None
++        ):
++            rotated = ops.norm_rope(self, q, k, v, rope)
++        if rotated is not None:
++            # Only the plain SDPA path: K/V exports must retain the pre-RoPE key.
++            mask = None if key_mask is None else key_mask[:, None, None, :]
++            attn = _sdpa(*rotated, mask).flatten(2)
++        else:
++            q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
++            k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
++            # By keyword and only when set: probes that patch ``_attention`` keep the
++            # nine-argument call.
++            gate = {} if ref_gate is None else {"ref_gate": ref_gate}
++            attn = self._attend(
++                q, k, v, rope, self.heads, key_mask, ref_start, ref_isolate, ref_kv, **gate
++            )
+         x = x + _gated(self.proj["o"](attn), gate_a, ref_start)
+-        y = _affine(self.norm2(x), scale_f, shift_f, ref_start)
+-        hidden, gate = self.proj["ffn_up_gate"](y.to(dtype)).chunk(2, -1)
+-        x = x + _gated(self.proj["ffn_down"](_situ(hidden, gate)), gate_f, ref_start)
++        y = _projection_input(self.norm2, x, scale_f, shift_f, ref_start, dtype, ops)
++        activated = _packed_situ(self.proj["ffn_up_gate"](y), ops)
++        x = x + _gated(self.proj["ffn_down"](activated), gate_f, ref_start)
+         return (x, k, v) if kv_out else x
+
+     def ref_rows(self, x, rope, modulation):
+diff --git a/library/moss/requests.py b/library/moss/requests.py
+--- a/library/moss/requests.py
++++ b/library/moss/requests.py
+@@ -5,9 +5,8 @@
+
+ Model directory: ``--model_dir`` if given, else ``ANIMA_MOSS_MODEL_DIR`` (env or
+ ``.env``), else ``models/moss_image`` under the repo home. It holds one diffusers
+-folder per variant, ``MOSS-Image-Base/`` and ``MOSS-Image-SFT/`` (``transformer/``,
+-``text_encoder/``, ``vae/``, ``tokenizer/``, ``scheduler/``); SFT differs from Base
+-in ``transformer/`` only.
++folder per variant (``MOSS-Image-Base/``, ``MOSS-Image-SFT/`` and
++``MOSS-Image-heal/``); only ``transformer/`` varies between them.
+ """
+
+ from __future__ import annotations
+@@ -60,11 +59,11 @@
+
+
+ def variant_dir(model_dir: str | Path | None, variant: str) -> Path:
+-    """The diffusers folder of one variant (``base`` / ``sft``)."""
++    """The diffusers folder of one variant."""
+     return resolve_model_dir(model_dir) / VARIANT_DIRS[variant]
+
+
+-_MODEL_DIR_HELP = f"folder holding MOSS-Image-Base/ and MOSS-Image-SFT/ (default: ${MODEL_DIR_ENV} or models/{MODEL_DIR_NAME})"
++_MODEL_DIR_HELP = f"parent of the MOSS variant folders (default: ${MODEL_DIR_ENV} or models/{MODEL_DIR_NAME})"
+
+
+ @dataclass
+@@ -486,7 +485,7 @@
+         "",
+         "scripts/moss/dit_gptq.py file with the calibrated forward copies. Empty: on "
+         "Base the "
+-        "catalog's moss_dit_int8, fetched on first use; on SFT round to nearest. "
++        "catalog's moss_dit_int8, fetched on first use; SFT and Heal round to nearest. "
+         "rtn = round to nearest",
+         advanced=True,
+     )
+@@ -752,8 +751,34 @@
+         "muon: Newton–Schulz-orthogonalised updates on the adapter matrices "
+         "(Moonlight lr scaling 0.2·sqrt(max(m, n)), so AdamW's lr carries over; "
+         "MOSS was pretrained with Muon–AdamW; needs 2D adapter weights, so "
+-        "lokr / loha take adamw). adamw: the earlier default",
+-        choices=("adamw", "muon"),
++        "lokr / loha take adamw). adamw: the earlier default. automagic3: "
++        "AI Toolkit v3's pooled adaptive-rate controller; lr is its starting rate",
++        choices=("adamw", "muon", "automagic3"),
++        advanced=True,
++    )
++    automagic_min_lr: float = _f(
++        2e-5,
++        "automagic3 lower learning-rate rail; ignored by adamw / muon",
++        advanced=True,
++    )
++    automagic_max_lr: float = _f(
++        1e-3,
++        "automagic3 upper learning-rate rail; ignored by adamw / muon",
++        advanced=True,
++    )
++    automagic_weight_decay: float = _f(
++        1e-5,
++        "automagic3 decoupled weight decay; ignored by adamw / muon",
++        advanced=True,
++    )
++    automagic_polarity_history: int = _f(
++        8,
++        "automagic3 sign-window length (2–64); ignored by adamw / muon",
++        advanced=True,
++    )
++    automagic_clip_threshold: float = _f(
++        1.0,
++        "automagic3 trust-region update clip; ignored by adamw / muon",
+         advanced=True,
+     )
+     warmup_ratio: float = _f(0.05, "linear warmup, as a fraction of all updates")
+@@ -806,10 +831,16 @@
+         advanced=True,
+     )
+     sample_cfg: float = _f(
+-        DEFAULT_CFG, "sample CFG (uncond skips block 22, as generate)", advanced=True
++        DEFAULT_CFG, "sample CFG (see sample_uncond_skip)", advanced=True
+     )
+     sample_seed: int = _f(
+         42, "seed of the first sample prompt (+1 per prompt)", advanced=True
++    )
++    sample_uncond_skip: str = _f(
++        ",".join(map(str, DEFAULT_UNCOND_SKIP)),
++        "comma-separated block indices skipped by the uncond branch during training "
++        "previews; empty = skip none",
++        advanced=True,
+     )
+     sample_prompt_format: str = _f(
+         "auto",
+@@ -1163,7 +1194,7 @@
+         "",
+         "scripts/moss/dit_gptq.py file with the calibrated forward copies. Empty: on "
+         "Base the "
+-        "catalog's moss_dit_int8, fetched on first use; on SFT round to nearest. "
++        "catalog's moss_dit_int8, fetched on first use; SFT and Heal round to nearest. "
+         "rtn = round to nearest. Stamped as int8_base_id",
+         advanced=True,
+     )
+@@ -1188,8 +1219,8 @@
+     )
+     lora_dtype: str = _f(
+         "bf16",
+-        "dtype the LoRA is saved in; training keeps fp32 masters and runs the "
+-        "rank GEMMs in block_dtype",
++        "dtype the LoRA is saved in; training keeps fp32 masters regardless of "
++        "the save dtype",
+         choices=("bf16", "fp16", "fp32"),
+     )
+     targets: str = _f(TARGETS, "fullmatch regex over linear names", advanced=True)
+@@ -1212,6 +1243,13 @@
+         0.0,
+         "noise sampling: redraw until sigma >= this, so the LoRA trains on the "
+         "high-noise steps alone (render it with lora_sigma_min); 0 = off",
++        advanced=True,
++    )
++    clean_end_share: float = _f(
++        0.0,
++        "constant share of steps sampled at clean-end sigma < 0.5; 0 = the "
++        "sigmoid/high-noise distribution. A simple MOSS equivalent of the "
++        "Fizgig Clean-end share experiment",
+         advanced=True,
+     )
+     max_grad_norm: float = _f(1.0, "gradient clip", advanced=True)
+diff --git a/library/moss/train.py b/library/moss/train.py
+--- a/library/moss/train.py
++++ b/library/moss/train.py
+@@ -109,6 +109,7 @@
+     set_activation_memory_budget,
+     step_reserve_gb,
+ )
++from library.runtime.device import is_pre_ampere_cuda
+ from library.runtime.progress import ProgressSink, command_job_path, run_scope
+
+
+@@ -240,6 +241,7 @@
+             req.sigma_cutoff,
+             req.sigma_uniform,
+             sigma_min=req.sigma_min,
++            clean_end_share=req.clean_end_share,
+         )
+         return training_loss(transformer, latent, embeds, sigma, gen=noise_gen, ref=ref)
+
+@@ -286,7 +288,11 @@
+     # at 2^0; its 2^-2 variant costs MOSS nothing measurable (report_dq.md in the build's repo).
+     # Read on each backward call, so it applies under compile too; other wheels ignore it.
+     os.environ.setdefault("FLASH_ATTN_FP16ACC_DQ_SHIFT", "-2")
+-    req = settle_block_dtype(req)
++    device = torch.device("cuda")
++    fp16 = is_pre_ampere_cuda(device)
++    # The new int8 fp16 path still uses BF16 GEMMs in backward. T4 instead
++    # uses the ordinary block path with half weights and a loss scaler below.
++    req = replace(req, block_dtype="fp16") if fp16 else settle_block_dtype(req)
+     schedule = lr_plan(req, len(samples))
+     if req.full_matrix and req.algo != "lokr":
+         raise ValueError("full_matrix requires algo='lokr'")
+@@ -318,8 +324,6 @@
+     # Its own RNG: a rich log record draws from the global one (rich's Style link ids).
+     shuffle_rng = random.Random(req.seed)
+     gen = torch.Generator().manual_seed(req.seed)
+-    device = torch.device("cuda")
+-
+     img = sorted(s.n_img for s in samples)
+     txt = sorted(s.n_text for s in samples)
+     print(
+@@ -515,9 +519,38 @@
+     reserve_gb = step_reserve_gb(
+         joint, grad_checkpointing=req.grad_checkpointing, budget=budget
+     )
+-    attached = place(
+-        transformer, device, req.blocks_to_swap, reserve_gb, req.swap_h2d_only
+-    )
++    swap = req.blocks_to_swap
++    if fp16 and swap < 0:
++        from library.runtime.blockswap import auto_blocks_to_swap
++
++        # Conversion already placed the INT8 copies on CUDA. The planner charges
++        # every block, so add back exactly the bytes it would count twice.
++        placed_gb = sum(
++            t.numel() * t.element_size()
++            for t in (*transformer.layers.parameters(), *transformer.layers.buffers())
++            if t.is_cuda
++        ) / 1024**3
++        # Leave an extra GiB for SDPA, the optimizer and allocator growth on T4.
++        swap = auto_blocks_to_swap(
++            transformer, transformer.layers, free_vram_gb() + placed_gb,
++            activation_reserve_gb=reserve_gb + 1.0,
++        )
++    if fp16 and swap > 20:
++        raise SystemExit(
++            f"T4: {swap} swap blocks exceed the 12 GB RAM plan. Free GPU memory "
++            "or reduce resolution; use gradient checkpointing and swap <= 20."
++        )
++    attached = place(transformer, device, swap, reserve_gb, req.swap_h2d_only)
++    if fp16:
++        # First place the mapped BF16 checkpoint. Casting before placement
++        # materializes a private ~9 GiB copy on the 12 GB Colab host.
++        for p in transformer.parameters():
++            if p.dtype == torch.bfloat16:
++                p.data = p.data.half()
++        print(
++            f"T4: FP16 GEMMs, dynamic loss scaling, {swap} swap blocks",
++            flush=True,
++        )
+     if budgeted and budget < 1.0:
+         set_activation_memory_budget(budget)
+         print(f"activation memory budget {budget}", flush=True)
+@@ -614,6 +647,7 @@
+     params = list(network.parameters())  # EMA and saves
+     adapter_params = params
+     optimizer, optimizer_name = setup.make_optimizer(req, adapter_params)
++    scaler = torch.amp.GradScaler("cuda", init_scale=256.0, enabled=fp16)
+     teacher_w = None
+     if teachers is not None:
+         from library.moss.distill import TeacherWeights
+@@ -628,7 +662,13 @@
+         extra = ExtraTerm(req.distill_extra_sigma, req.seed, device)
+     total, updates, warmup = schedule.steps, schedule.updates, schedule.warmup
+     accum = req.grad_accum
+-    lr_sched = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule.factor)
++    if optimizer_name == "automagic3":
++        if schedule.stage_ends:
++            raise ValueError("automagic3 owns its LR; choose AdamW for lr_stage_epochs")
++        lr_sched = None
++        print("automagic3 owns the learning rate; warmup_ratio is ignored", flush=True)
++    else:
++        lr_sched = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule.factor)
+     if schedule.stage_ends:
+         print(
+             f"LR {req.lr_stage_epochs} epochs: peak {req.lr:g} → cosine → "
+@@ -646,7 +686,7 @@
+     shadows = [[] for _ in spans]
+     main_shadow = shadows[0] if req.ema_window else None
+     update_ema = ema_step_card if req.ema_card else ema_step
+-    staging, n_updates = [], 0
++    staging, n_updates, skipped_updates = [], 0, 0
+     if spans:
+         staging = [
+             torch.empty(p.shape, dtype=torch.float32, pin_memory=True) for p in params
+@@ -678,6 +718,8 @@
+     )
+     if int8_base is not None:
+         meta.update(int8_base.metadata())
++    if fp16:
++        meta["compute_dtype"] = "fp16"
+
+     @contextlib.contextmanager
+     def weights_of(shadow: list | None):
+@@ -795,6 +837,7 @@
+                     req.sigma_cutoff,
+                     req.sigma_uniform,
+                     sigma_min=req.sigma_min,
++                    clean_end_share=req.clean_end_share,
+                 )
+                 teach, teach_add = None, 0.0
+                 ramp_lo = req.distill_sigma_min - req.distill_sigma_ramp
+@@ -901,10 +944,10 @@
+                 kinds["distill_open"] += int(parts.get("gate", 0.0))
+                 align = repa.loss() if repa is not None else None
+                 if align is not None:
+-                    ((loss + req.repa_weight * align) / accum).backward()
++                    scaler.scale((loss + req.repa_weight * align) / accum).backward()
+                     aligns.append(align.item())
+                 else:
+-                    (loss / accum).backward()
++                    scaler.scale(loss / accum).backward()
+                 if neg is not None:
+                     # Its own backward: the two graphs never sit on the card together.
+                     neg = neg.unsqueeze(0).to(device)
+@@ -926,7 +969,7 @@
+                         ref,
+                         attached,
+                     )
+-                    (req.preserve_weight * pres / accum).backward()
++                    scaler.scale(req.preserve_weight * pres / accum).backward()
+                     parts["pres"] = pres.item()
+                 if extra is not None:
+                     xsigma = extra.sigma()
+@@ -948,7 +991,7 @@
+                         ),
+                     )
+                     scale = req.distill_extra_weight * extra.balance(loss, xloss)
+-                    (scale * xloss / accum).backward()
++                    scaler.scale(scale * xloss / accum).backward()
+                     kinds["distill_extra"] += 1
+                     parts.update(
+                         x=xloss.item(),
+@@ -957,15 +1000,27 @@
+                         x_scale=scale,
+                     )
+                 step += 1
+-                step_lr = lr_sched.get_last_lr()[0]
++                step_lr = (
++                    lr_sched.get_last_lr()[0] if lr_sched is not None
++                    else optimizer.get_avg_learning_rate()
++                )
+                 updated = step % accum == 0 or step == total
+                 if updated:
++                    scaler.unscale_(optimizer)
+                     grad_norm = torch.nn.utils.clip_grad_norm_(
+                         adapter_params, req.max_grad_norm
+                     ).item()
+-                    optimizer.step()
+-                    lr_sched.step()
++                    old_scale = scaler.get_scale()
++                    scaler.step(optimizer)
++                    scaler.update()
+                     optimizer.zero_grad(set_to_none=True)
++                    updated = scaler.get_scale() >= old_scale
++                    if not updated:
++                        skipped_updates += 1
++                        print(f"step {step}: FP16 overflow, update skipped; LR held", flush=True)
++                if updated:
++                    if lr_sched is not None:
++                        lr_sched.step()
+                     n_updates += 1
+                     if teacher_w is not None:
+                         teacher_w.update()
+@@ -1038,6 +1093,8 @@
+                 f"{sum(holes.cover) / len(holes.cover):.3f}",
+                 flush=True,
+             )
++        if fp16 and not n_updates:
++            raise RuntimeError("FP16 loss scaling skipped every optimizer update")
+         final = save(shadow=main_shadow)
+         sink.ckpt(global_step=step, path=str(final))
+         if any(shadows):
+@@ -1054,6 +1111,8 @@
+             "fit": fit,
+             "steps": step,
+             "optimizer_updates": n_updates,
++            "skipped_updates": skipped_updates,
++            "compute_dtype": req.block_dtype,
+             "lr_stage_ends": schedule.stage_ends,
+             "joint_tokens_max": joint,
+             "text_truncated_samples": truncated,
+@@ -1079,5 +1138,7 @@
+     if int8_base is not None:
+         int8_base.close()
+     if attached is not None:
+-        attached.detach()
++        # The training process is done with this model. Copying it back to a
++        # 12 GB host can kill the process just after the checkpoint was saved.
++        attached.detach(to_cpu=not fp16)
+     return final
+diff --git a/library/moss/training/automagic3.py b/library/moss/training/automagic3.py
+new file mode 100644
+--- /dev/null
++++ b/library/moss/training/automagic3.py
+@@ -0,0 +1,259 @@
++"""A small, non-fused Automagic v3 optimizer for MOSS LoRA training.
++
++The controller is adapted from Ostris' AI Toolkit Automagic3 implementation
++(MIT, copyright Ostris, LLC 2024). MOSS keeps its LoRA parameters as fp32
++masters, so this version intentionally uses the ordinary ``.step()`` path:
++that keeps gradient clipping, GradScaler and gradient accumulation in the
++MOSS trainer working as expected. It retains the v3 control rule: one shared
++learning rate per parameter group, raised by consistent update directions and
++lowered by a perfect alternating-sign window.
++
++https://github.com/ostris/ai-toolkit/blob/main/toolkit/optimizers/automagic3.py
++
++MIT License
++
++Copyright (c) 2024 Ostris, LLC
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++"""
++
++from __future__ import annotations
++
++import torch
++
++
++class Automagic3(torch.optim.Optimizer):
++    """Automagic v3 with one pooled adaptive rate per parameter group."""
++
++    def __init__(
++        self,
++        params,
++        *,
++        lr: float = 1e-6,
++        min_lr: float = 1e-8,
++        max_lr: float = 1e-3,
++        beta2: float = 0.999,
++        eps: float = 1e-30,
++        clip_threshold: float = 1.0,
++        weight_decay: float = 0.0,
++        polarity_history: int = 8,
++    ):
++        if not 0 < min_lr <= lr <= max_lr:
++            raise ValueError("automagic3 needs 0 < min_lr <= lr <= max_lr")
++        if clip_threshold <= 0:
++            raise ValueError(f"clip_threshold must be positive, got {clip_threshold}")
++        history = max(2, min(64, int(polarity_history)))
++        defaults = dict(
++            lr=float(lr),
++            min_lr=float(min_lr),
++            max_lr=float(max_lr),
++            beta2=float(beta2),
++            eps=float(eps),
++            clip_threshold=float(clip_threshold),
++            weight_decay=float(weight_decay),
++            polarity_history=history,
++        )
++        super().__init__(params, defaults)
++        self._group_lrs: list[torch.Tensor | None] = [
++            None for _ in self.param_groups
++        ]
++        self._group_num: list[torch.Tensor | None] = [
++            None for _ in self.param_groups
++        ]
++        self._group_den: list[torch.Tensor | None] = [
++            None for _ in self.param_groups
++        ]
++        self._param_group = {
++            p: group_index
++            for group_index, group in enumerate(self.param_groups)
++            for p in group["params"]
++        }
++
++    @staticmethod
++    def _rms(value: torch.Tensor) -> torch.Tensor:
++        return value.norm(2) / (value.numel() ** 0.5)
++
++    @staticmethod
++    def _approx_sq_grad(row: torch.Tensor, col: torch.Tensor) -> torch.Tensor:
++        row_factor = (row / row.mean(dim=-1, keepdim=True)).rsqrt_().unsqueeze(-1)
++        col_factor = col.unsqueeze(-2).rsqrt()
++        return row_factor * col_factor
++
++    @staticmethod
++    def _pack_bits(bits: torch.Tensor) -> torch.Tensor:
++        flat = bits.reshape(-1).to(torch.uint8)
++        pad = (-flat.numel()) % 8
++        if pad:
++            flat = torch.cat((flat, flat.new_zeros(pad)))
++        weights = flat.new_tensor([1, 2, 4, 8, 16, 32, 64, 128])
++        return (flat.view(-1, 8) * weights).sum(-1, dtype=torch.uint8)
++
++    def _init_state(self, p: torch.Tensor, group: dict) -> None:
++        state = self.state[p]
++        group_index = self._param_group[p]
++        group_lr = self._group_lrs[group_index]
++        if group_lr is None:
++            group_lr = torch.tensor(group["lr"], dtype=torch.float32, device=p.device)
++            self._group_lrs[group_index] = group_lr
++        state["step"] = 0
++        state["lr"] = group_lr.clone()
++        state["hist_idx"] = 0
++        state["hist_fill"] = 0
++        width = (p.numel() + 7) // 8
++        state["sign_history"] = torch.zeros(
++            (group["polarity_history"], width), dtype=torch.uint8, device=p.device
++        )
++        if p.dim() >= 2:
++            state["exp_avg_sq_row"] = torch.zeros(
++                p.shape[:-1], dtype=torch.float32, device=p.device
++            )
++            state["exp_avg_sq_col"] = torch.zeros(
++                p.shape[:-2] + p.shape[-1:], dtype=torch.float32, device=p.device
++            )
++        else:
++            state["exp_avg_sq"] = torch.zeros(
++                p.shape, dtype=torch.float32, device=p.device
++            )
++
++    @torch.no_grad()
++    def _update_param(self, p: torch.Tensor, group: dict) -> None:
++        if p.grad is None:
++            return
++        state = self.state[p]
++        if not state:
++            self._init_state(p, group)
++        grad = p.grad
++        if grad.is_sparse:
++            raise RuntimeError("Automagic3 does not support sparse gradients")
++        grad = grad.float()
++        grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
++
++        beta2, eps = group["beta2"], group["eps"]
++        sq = grad.square()
++        if p.dim() >= 2:
++            row = state["exp_avg_sq_row"]
++            col = state["exp_avg_sq_col"]
++            row.mul_(beta2).add_(sq.mean(dim=-1).add(eps), alpha=1 - beta2)
++            col.mul_(beta2).add_(sq.mean(dim=-2).add(eps), alpha=1 - beta2)
++            update = self._approx_sq_grad(row, col).mul_(grad)
++        else:
++            moment = state["exp_avg_sq"]
++            moment.mul_(beta2).add_(sq.add(eps), alpha=1 - beta2)
++            update = moment.rsqrt().mul_(grad)
++
++        update.div_((self._rms(update) / group["clip_threshold"]).clamp_(min=1.0))
++        update.clamp_(-group["clip_threshold"], group["clip_threshold"])
++
++        history = state["sign_history"]
++        index = state["hist_idx"]
++        history[index].copy_(self._pack_bits(update > 0))
++        state["hist_idx"] = (index + 1) % history.shape[0]
++        fill = min(history.shape[0], state["hist_fill"] + 1)
++        state["hist_fill"] = fill
++        if fill == history.shape[0]:
++            shifts = history.new_tensor(range(8))
++            bits = (
++                (history.unsqueeze(-1) >> shifts)
++                .bitwise_and_(1)
++                .view(history.shape[0], -1)[:, : p.numel()]
++            )
++            bits = torch.roll(bits, -state["hist_idx"], dims=0)
++            signs = bits.to(torch.int16)
++            flips = signs[1:] ^ signs[:-1]
++            up = signs.sum(0).eq(history.shape[0]) | signs.sum(0).eq(0)
++            down = flips.sum(0).eq(history.shape[0] - 1)
++            weight = update.abs().reshape(-1)
++            vote = (weight * up).sum() - (weight * down).sum()
++            group_index = self._param_group[p]
++            denominator = weight.sum()
++            if self._group_num[group_index] is None:
++                self._group_num[group_index] = vote
++                self._group_den[group_index] = denominator
++            else:
++                self._group_num[group_index].add_(vote)
++                self._group_den[group_index].add_(denominator)
++
++        lr = state["lr"]
++        if group["weight_decay"]:
++            update.add_(p, alpha=group["weight_decay"])
++        p.addcmul_(update, lr, value=-1.0)
++        state["step"] += 1
++
++    @torch.no_grad()
++    def _apply_group_votes(self) -> None:
++        for index, group in enumerate(self.param_groups):
++            numerator = self._group_num[index]
++            if numerator is None:
++                continue
++            denominator = self._group_den[index].clamp_(min=1e-30)
++            signal = (numerator / denominator).clamp_(-1.0, 1.0)
++            group_lr = self._group_lrs[index]
++            if group_lr is None:
++                raise RuntimeError("Automagic3 group rate was not initialized")
++            group_lr.mul_(signal.exp_()).clamp_(
++                min=group["min_lr"], max=group["max_lr"]
++            )
++            for p in group["params"]:
++                if p in self.state and "lr" in self.state[p]:
++                    self.state[p]["lr"].copy_(group_lr)
++            self._group_num[index] = None
++            self._group_den[index] = None
++
++    @torch.no_grad()
++    def step(self, closure=None):
++        loss = None
++        if closure is not None:
++            with torch.enable_grad():
++                loss = closure()
++        for group in self.param_groups:
++            for p in group["params"]:
++                if p.requires_grad:
++                    self._update_param(p, group)
++        self._apply_group_votes()
++        return loss
++
++    def get_learning_rates(self) -> list[float]:
++        out = []
++        for index, group in enumerate(self.param_groups):
++            rate = self._group_lrs[index]
++            out.append(float(rate) if rate is not None else float(group["lr"]))
++        return out
++
++    def get_avg_learning_rate(self) -> float:
++        rates = self.get_learning_rates()
++        return sum(rates) / len(rates) if rates else 0.0
++
++    def load_state_dict(self, state_dict):
++        super().load_state_dict(state_dict)
++        self._param_group = {
++            p: group_index
++            for group_index, group in enumerate(self.param_groups)
++            for p in group["params"]
++        }
++        self._group_lrs = [None for _ in self.param_groups]
++        self._group_num = [None for _ in self.param_groups]
++        self._group_den = [None for _ in self.param_groups]
++        for index, group in enumerate(self.param_groups):
++            for p in group["params"]:
++                state = self.state.get(p)
++                if state is not None and "lr" in state:
++                    # Optimizer.load_state_dict casts the packed bytes to p.dtype.
++                    state["sign_history"] = state["sign_history"].to(torch.uint8)
++                    if self._group_lrs[index] is None:
++                        self._group_lrs[index] = state["lr"].float().clone()
+diff --git a/library/moss/training/data.py b/library/moss/training/data.py
+--- a/library/moss/training/data.py
++++ b/library/moss/training/data.py
+@@ -273,9 +273,23 @@
+     uniform: float = 0.01,
+     total: int = NUM_TRAIN_TIMESTEPS,
+     sigma_min: float = 0.0,
++    clean_end_share: float = 0.0,
+ ) -> float:
+     """One σ on the ``{1/T … 1}`` grid, from report eq. (4). ``sigma_min`` redraws
+     until σ ≥ it; at 0 the draws are the ones a run without it takes."""
++    if not 0.0 <= sigma_min <= 1.0:
++        raise ValueError(f"sigma_min must be in [0, 1], got {sigma_min}")
++    if not 0.0 <= clean_end_share <= 1.0:
++        raise ValueError(f"clean_end_share must be in [0, 1], got {clean_end_share}")
++    if clean_end_share:
++        # The midpoint belongs to the noisy half. randint's upper bound is exclusive.
++        first = max(1, math.ceil(sigma_min * total))
++        stop = (total + 1) // 2
++        if first >= stop:
++            raise ValueError("clean_end_share needs a grid point in [sigma_min, 0.5)")
++        if torch.rand((), generator=gen).item() < clean_end_share:
++            return int(torch.randint(first, stop, (), generator=gen)) / total
++        sigma_min = 0.5
+     while True:
+         sigma = _draw_sigma(gen, mu, s, cutoff, uniform, total)
+         if sigma >= sigma_min:
+diff --git a/library/moss/training/muon.py b/library/moss/training/muon.py
+--- a/library/moss/training/muon.py
++++ b/library/moss/training/muon.py
+@@ -14,15 +14,20 @@
+ import torch
+ from torch import Tensor
+
++from library.runtime.device import is_pre_ampere_cuda
++
+
+ def zeropower(update: Tensor, coefficients, steps: int, eps: float) -> Tensor:
+     """``_zeropower_via_newtonschulz`` on ``(B, H, W)``; bf16, as there."""
+     a, b, c = coefficients
+     tall = update.size(1) > update.size(2)
+-    x = update.bfloat16()
++    fp16 = is_pre_ampere_cuda(update.device)
++    x = update.float() if fp16 else update.bfloat16()
+     if tall:
+         x = x.mT
+     x = x / torch.linalg.vector_norm(x, dim=(1, 2), keepdim=True).clamp(min=eps)
++    if fp16:
++        x = x.half()
+     for _ in range(steps):
+         gram = x @ x.mT
+         gram = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+diff --git a/library/moss/training/sampling.py b/library/moss/training/sampling.py
+--- a/library/moss/training/sampling.py
++++ b/library/moss/training/sampling.py
+@@ -3,8 +3,8 @@
+ The prompts are encoded once, before the DiT loads, on the cache's text encoder,
+ template, prompt tail and caption form (``cached_embeds``, generate's TE cache).
+ A render runs the training transformer with its adapters as they stand: no
+-grad, ER-SDE with CFG and the uncond branch skipping block 22, as
+-``scripts/moss/generate.py`` renders by default. Under ``compile`` the token
++grad, ER-SDE with CFG and the uncond branch skipping ``sample_uncond_skip``
++(default: block 22). Under ``compile`` the token
+ range ``compile_blocks`` marks takes in the sample lengths (``seq_range``), so
+ the no-grad graph is one more dynamic graph per block, compiled once. The VAE decodes on the CPU in
+ a background thread (fp32, ~15 s per 1024² image), so training resumes while
+@@ -12,7 +12,7 @@
+
+ Under block swap each forward is followed by ``attached.prepare`` (the
+ training schedule leaves the head evicted after a forward no backward follows,
+-as the distill teacher's does), and the skipped block 22 runs its swap hooks
++as the distill teacher's does), and skipped blocks run their swap hooks
+ through ``transformer.skip_hook``. Not with reference latents (i2i) or
+ ``delta_rows``.
+ """
+@@ -29,7 +29,6 @@
+ from library.env import resolve_under_home
+ from library.moss.requests import (
+     DEFAULT_SHIFT,
+-    DEFAULT_UNCOND_SKIP,
+     TrainRequest,
+     resolve_model_dir,
+ )
+@@ -143,10 +142,12 @@
+         """Every prompt at the current weights → ``samples/<tag>_<k>.png`` (decoded
+         in the background)."""
+         from library.moss.generate import denoise, initial_noise
++        from library.moss.generation.jobs import parse_skip
+         from library.moss.loader import pad_embeds
+         from library.moss.model import snapped_sigmas
+
+         req, device = self.req, self.device
++        skip = parse_skip(req.sample_uncond_skip)
+         self.out_dir.mkdir(parents=True, exist_ok=True)
+         sigmas = snapped_sigmas(req.sample_steps, DEFAULT_SHIFT)
+         uncond = uncond_mask = None
+@@ -175,7 +176,7 @@
+                     uncond_mask,
+                     sigmas,
+                     cfg=req.sample_cfg,
+-                    uncond_skip=DEFAULT_UNCOND_SKIP,
++                    uncond_skip=skip,
+                     sampler="er_sde",
+                     seed=seed,
+                 ).cpu()
+diff --git a/library/moss/training/setup.py b/library/moss/training/setup.py
+--- a/library/moss/training/setup.py
++++ b/library/moss/training/setup.py
+@@ -441,6 +441,24 @@
+ ) -> tuple[torch.optim.Optimizer, str]:
+     """``(optimizer, its name)``; muon only on ``lora``, whose matrices it needs."""
+     name = req.optimizer
++    if name == "automagic3":
++        from library.moss.training.automagic3 import Automagic3
++
++        optimizer = Automagic3(
++            params,
++            lr=req.lr,
++            min_lr=req.automagic_min_lr,
++            max_lr=req.automagic_max_lr,
++            weight_decay=req.automagic_weight_decay,
++            polarity_history=req.automagic_polarity_history,
++            clip_threshold=req.automagic_clip_threshold,
++        )
++        print(
++            "automagic3 (non-fused): start lr "
++            f"{req.lr:g}, rails {req.automagic_min_lr:g}–{req.automagic_max_lr:g}",
++            flush=True,
++        )
++        return optimizer, name
+     if name == "muon" and req.algo != "lora":
+         print(
+             f"muon is measured on lora only; {req.algo} trains with adamw", flush=True
+@@ -496,6 +514,7 @@
+         "sigma": f"mu={req.sigma_mu} s={req.sigma_s} cutoff={req.sigma_cutoff} "
+         f"uniform={req.sigma_uniform}"
+         + (f" min={req.sigma_min}" if req.sigma_min else ""),
++        "clean_end_share": req.clean_end_share,
+         "caption_dropout": req.caption_dropout,
+         "plain_caption_rate": req.plain_caption_rate if n_plain else 0.0,
+         "caption_variant_rate": req.caption_variant_rate if n_variant_samples else 0.0,
+@@ -512,6 +531,14 @@
+     if req.max_joint_tokens:
+         meta["max_joint_tokens"] = req.max_joint_tokens
+     meta["optimizer"] = optimizer
++    if optimizer == "automagic3":
++        meta.update(
++            automagic_min_lr=req.automagic_min_lr,
++            automagic_max_lr=req.automagic_max_lr,
++            automagic_weight_decay=req.automagic_weight_decay,
++            automagic_polarity_history=req.automagic_polarity_history,
++            automagic_clip_threshold=req.automagic_clip_threshold,
++        )
+     if req.stream != "bf16":
+         meta["stream"] = req.stream
+     if token_split != "off":
+diff --git a/library/moss/vision_te.py b/library/moss/vision_te.py
+--- a/library/moss/vision_te.py
++++ b/library/moss/vision_te.py
+@@ -10,6 +10,7 @@
+ import torch
+
+ from library.moss.loader import offload_by_layer, te_reserve_gb
++from library.runtime.device import is_pre_ampere_cuda
+ from library.moss.requests import variant_dir
+
+
+@@ -51,7 +52,10 @@
+         te = AutoModel.from_pretrained(
+             variant_dir(model_dir, "base") / "text_encoder", dtype=torch.bfloat16
+         ).eval()
+-    te.visual.to(device)
++    if is_pre_ampere_cuda(device):
++        te.visual.to(device, dtype=torch.float16)
++    else:
++        te.visual.to(device)
+     paged = offload_by_layer(te, device, te_reserve_gb(4096))
+     print(
+         f"[te] {precision}, vision resident, {paged} decoder layers paged", flush=True
+diff --git a/library/runtime/blockswap.py b/library/runtime/blockswap.py
+--- a/library/runtime/blockswap.py
++++ b/library/runtime/blockswap.py
+@@ -226,8 +226,8 @@
+         and nothing walked it back)."""
+         self.offloader.prepare_block_devices_before_forward(self.blocks, free_cache)
+
+-    def detach(self) -> None:
+-        """Remove the hooks, stop the mover, and bring every block back to CPU."""
++    def detach(self, *, to_cpu: bool = True) -> None:
++        """Stop the mover. A caller discarding the model can omit the CPU copy."""
+         for handle in self.handles:
+             handle.remove()
+         self.handles.clear()
+@@ -239,12 +239,13 @@
+             for handle in self.offloader.remove_handles:
+                 handle.remove()
+             self.offloader.remove_handles.clear()
+-        cpu = torch.device("cpu")
+-        for block in self.blocks:
+-            # A swapped block's parameters and buffers sit on different devices.
+-            block.to(cpu)
+-            weighs_to_device(block, cpu)
+-        self.model.to(cpu)
++        if to_cpu:
++            cpu = torch.device("cpu")
++            for block in self.blocks:
++                # A swapped block's parameters and buffers sit on different devices.
++                block.to(cpu)
++                weighs_to_device(block, cpu)
++            self.model.to(cpu)
+         if self.offloader.masters is not None:
+             self.offloader.masters.release()
+         self.offloader = None
+@@ -306,6 +307,10 @@
+         restore=not supports_backward,
+     )
+     loaded = {cuda_idx for _cpu, cuda_idx in schedule.values()}
++    if supports_backward:
++        # Frozen prefix blocks have no backward hooks firing to wait for the
++        # restored head. Wait at its next use, including a skipped CFG block.
++        loaded.update(range(blocks_to_swap))
+     attached.schedule, attached.loaded = schedule, loaded
+     for idx, block in enumerate(blocks):
+         if idx in loaded:
+diff --git a/library/runtime/device.py b/library/runtime/device.py
+--- a/library/runtime/device.py
++++ b/library/runtime/device.py
+@@ -4,6 +4,16 @@
+
+ import torch
+ import torch.nn as nn
++
++
++def is_pre_ampere_cuda(device: str | torch.device) -> bool:
++    """CUDA devices without native BF16 or FlashAttention 2 support."""
++    device = torch.device(device)
++    return (
++        device.type == "cuda"
++        and torch.version.hip is None
++        and torch.cuda.get_device_capability(device)[0] < 8
++    )
+
+
+ def clean_memory():
+diff --git a/library/moss/t4_ops.py b/library/moss/t4_ops.py
+new file mode 100644
+--- /dev/null
++++ b/library/moss/t4_ops.py
+@@ -0,0 +1,227 @@
++"""Eager MOSS kernels for Turing: fp32 stream, fp16 block projections, frozen norms.
++
++The backward recomputes from the inputs instead of keeping full-width fp32
++activations alive for every block. Only the variable-length token axis changes
++between steps; it sizes the grid, never a JIT specialization.
++"""
++
++import torch
++import triton
++import triton.language as tl
++from torch.autograd.function import once_differentiable
++
++
++def _fixed(x, shape, device):
++    return (
++        x.shape == shape
++        and x.device == device
++        and x.dtype == torch.float32
++        and x.is_contiguous()
++        and not x.requires_grad
++    )
++
++
++def _frozen_norm(norm, width, device):
++    # Calling the kernel in place of the module must not bypass a probe or offload hook.
++    return (
++        not norm._forward_hooks
++        and not norm._forward_pre_hooks
++        and not norm._backward_hooks
++        and not norm._backward_pre_hooks
++        and _fixed(norm.weight, (width,), device)
++    )
++
++
++@triton.jit
++def _modulated_rms(X, W, Scale, Shift, Y, DY, TILE: tl.constexpr):
++    # 3 x 1024 instead of masking a 4096-wide reduction. Each of 256 lanes
++    # holds three float4s; both passes fit Turing's 64-register full-warp budget.
++    col = tl.arange(0, TILE)
++    i = tl.program_id(0) * 3 * TILE + col
++    x0 = tl.load(X + i)
++    x1 = tl.load(X + i + TILE)
++    x2 = tl.load(X + i + 2 * TILE)
++    r = tl.rsqrt(tl.sum(x0 * x0 + x1 * x1 + x2 * x2, 0) / (3 * TILE) + 1.0e-6)
++    u = (x0 * r, x1 * r, x2 * r)
++    if DY is None:
++        for j in tl.static_range(3):
++            offset = col + j * TILE
++            y = u[j] * tl.load(W + offset) * (1.0 + tl.load(Scale + offset))
++            tl.store(Y + i + j * TILE, y + tl.load(Shift + offset))
++    else:
++        grads = ()
++        for j in tl.static_range(3):
++            offset = col + j * TILE
++            g = tl.load(DY + i + j * TILE).to(tl.float32)
++            grads += (g * (1.0 + tl.load(Scale + offset)) * tl.load(W + offset),)
++        dot = tl.sum(u[0] * grads[0] + u[1] * grads[1] + u[2] * grads[2], 0) / (3 * TILE)
++        for j in tl.static_range(3):
++            tl.store(Y + i + j * TILE, r * (grads[j] - u[j] * dot))
++
++
++def _modulate(x, w, scale, shift=None, dy=None):
++    out = torch.empty_like(x, dtype=torch.float16 if dy is None else torch.float32)
++    with torch.cuda.device_of(x):
++        _modulated_rms[(x.shape[1],)](
++            x, w, scale, shift, out, dy, 1024, num_warps=8
++        )
++    return out
++
++
++class _Modulate(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, x, w, scale, shift):
++        ctx.save_for_backward(x, w, scale)
++        return _modulate(x, w, scale, shift)
++
++    @staticmethod
++    @once_differentiable
++    def backward(ctx, dy):
++        return _modulate(*ctx.saved_tensors, dy=dy.contiguous()), None, None, None
++
++
++def modulate(norm, x, scale, shift):
++    """RMSNorm → affine → fp16; return None when a modulation gradient is needed."""
++    n = x.shape[-1]
++    if (
++        x.ndim == 3 and x.shape[0] == 1 and x.shape[1] > 0
++        and x.dtype == torch.float32 and x.is_contiguous()
++        and n == 3072
++        and _frozen_norm(norm, n, x.device)
++        and _fixed(scale, (1, n), x.device)
++        and _fixed(shift, (1, n), x.device)
++    ):
++        return _Modulate.apply(x, norm.weight, scale, shift)
++
++
++@triton.jit
++def _norm_rope(X, W, Rope, Y, DY, HEADS: tl.constexpr):
++    # Four 128-wide heads from the same token, one warp each. The cached
++    # frequencies are [sin | cos], shared by all heads, not interleaved pairs.
++    pid = tl.program_id(0)
++    col = tl.arange(0, 64)
++    i = (pid * 4 + tl.arange(0, 4))[:, None] * 128 + col[None, :]
++    pos = pid // (HEADS // 4) * 128 + col
++    s = tl.load(Rope + pos)[None, :]
++    c = tl.load(Rope + pos + 64)[None, :]
++    wa = tl.load(W + col)[None, :]
++    wb = tl.load(W + col + 64)[None, :]
++    a = tl.load(X + i).to(tl.float32)
++    b = tl.load(X + i + 64).to(tl.float32)
++    r = tl.rsqrt(tl.sum(a * a + b * b, 1) / 128.0 + 1.0e-6)[:, None]
++    u, v = a * r, b * r
++    if DY is None:
++        # _RMSNorm rounds *before* the fp32 weight, even with an fp32 stream.
++        left = u.to(tl.float16).to(tl.float32) * wa
++        right = v.to(tl.float16).to(tl.float32) * wb
++        lo, hi = left * c - right * s, right * c + left * s
++    else:
++        dl = tl.load(DY + i).to(tl.float32)
++        dh = tl.load(DY + i + 64).to(tl.float32)
++        ga = ((dl * c + dh * s) * wa).to(tl.float16).to(tl.float32)
++        gb = ((dh * c - dl * s) * wb).to(tl.float16).to(tl.float32)
++        dot = (tl.sum(ga * u + gb * v, 1) / 128.0)[:, None]
++        lo, hi = r * (ga - u * dot), r * (gb - v * dot)
++    tl.store(Y + i, lo)
++    tl.store(Y + i + 64, hi)
++
++
++def _rotate(x, w, rope, dy=None):
++    out = torch.empty_like(x)
++    with torch.cuda.device_of(x):
++        _norm_rope[(x.numel() // 512,)](
++            x, w, rope, out, dy, x.shape[-1] // 128, num_warps=4
++        )
++    return out
++
++
++class _Rotate(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, x, w, rope):
++        ctx.save_for_backward(x, w, rope)
++        return _rotate(x, w, rope)
++
++    @staticmethod
++    @once_differentiable
++    def backward(ctx, dy):
++        return _rotate(*ctx.saved_tensors, dy.contiguous()), None, None
++
++
++def norm_rope(block, q, k, v, rope):
++    """Pre-rotate Q/K directly into SDPA's fp16 (B, L, H, D) layout."""
++    heads = block.heads
++    if (
++        heads % 4 == 0 and q.ndim == 3 and q.numel() > 0
++        and q.shape[0] == 1 and q.shape[-1] == heads * 128
++        and q.shape == k.shape == v.shape
++        and q.device == k.device == v.device == rope.device
++        and q.dtype == k.dtype == v.dtype == torch.float16
++        and q.is_contiguous() and k.is_contiguous()
++        and _fixed(rope, (1, q.shape[1], 128), q.device)
++        and _frozen_norm(block.q_norm, 128, q.device)
++        and _frozen_norm(block.k_norm, 128, q.device)
++    ):
++        q = _Rotate.apply(q, block.q_norm.weight, rope)
++        k = _Rotate.apply(k, block.k_norm.weight, rope)
++        return tuple(t.unflatten(-1, (heads, 128)) for t in (q, k, v))
++
++
++@triton.jit
++def _tanh(x):
++    # Turing is the first architecture with native MUFU.TANH.
++    return tl.inline_asm_elementwise(
++        "tanh.approx.f32 $0, $1;", constraints="=f,f", args=[x],
++        dtype=tl.float32, is_pure=True, pack=1,
++    )
++
++
++@triton.jit
++def _situ(X, Y, DY, N: tl.constexpr):
++    # Read the two halves of each packed projection row without contiguous copies.
++    j = tl.program_id(0) * 512 + tl.arange(0, 512)
++    i = j + (tl.program_id(0) // (N // 512)) * N
++    h = tl.load(X + i).to(tl.float32)
++    g = tl.load(X + i + N).to(tl.float32)
++    a = _tanh(g * 0.25).to(tl.float16)
++    b = _tanh((h / 25.0).to(tl.float16).to(tl.float32)).to(tl.float16)
++    p = tl.sigmoid(g).to(tl.float16)
++    gate = (4.0 * a * p).to(tl.float16)
++    hidden = (25.0 * b).to(tl.float16)
++    if DY is None:
++        tl.store(Y + j, gate * hidden)
++    else:
++        dy = tl.load(DY + j).to(tl.float32)
++        af, bf, pf = a.to(tl.float32), b.to(tl.float32), p.to(tl.float32)
++        dh = dy * gate * (1.0 - bf * bf)
++        dg = dy * hidden * pf * (1.0 - af * af + 4.0 * af * (1.0 - pf))
++        tl.store(Y + i, dh)
++        tl.store(Y + i + N, dg)
++
++
++class _SiTU(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, packed):
++        ctx.save_for_backward(packed)
++        n = packed.shape[-1] // 2
++        out = packed.new_empty((*packed.shape[:-1], n))
++        with torch.cuda.device_of(packed):
++            _situ[(out.numel() // 512,)](packed, out, None, n, num_warps=4)
++        return out
++
++    @staticmethod
++    @once_differentiable
++    def backward(ctx, dy):
++        (packed,) = ctx.saved_tensors
++        dx = torch.empty_like(packed)
++        with torch.cuda.device_of(packed):
++            _situ[(dy.numel() // 512,)](packed, dx, dy.contiguous(), dy.shape[-1], num_warps=4)
++        return dx
++
++
++def situ(packed):
++    """SiTU over [hidden | gate], with one packed gradient for ffn_up_gate."""
++    if (
++        packed.dtype == torch.float16 and packed.is_contiguous()
++        and packed.numel() > 0 and packed.shape[-1] % 1024 == 0
++    ):
++        return _SiTU.apply(packed)
+diff --git a/bench/moss_t4/run_bench.py b/bench/moss_t4/run_bench.py
+new file mode 100644
+--- /dev/null
++++ b/bench/moss_t4/run_bench.py
+@@ -0,0 +1,136 @@
++"""Check and time eager MOSS operators against the sm_75 kernels, without weights."""
++
++import argparse
++import math
++import os
++import statistics
++from types import SimpleNamespace
++
++import torch
++
++from bench._common import make_run_dir, write_result
++from library.moss import model
++
++
++def cases(ops, tokens, device):
++    rng = torch.Generator(device=device).manual_seed(42)
++
++    def rand(*shape):
++        return torch.randn(*shape, device=device, generator=rng)
++
++    def norm(n):
++        layer = model._RMSNorm(n).to(device).requires_grad_(False)
++        layer.weight.copy_(rand(n))
++        return layer
++
++    x = rand(1, tokens, 3072).requires_grad_()
++    scale, shift = rand(1, 6, 3072).unbind(1)[:2]
++    layer = norm(3072)
++    yield (
++        "modulated_rms", (x,),
++        lambda: (model._affine(layer(x), scale, shift, None).half(),),
++        lambda: (ops.modulate(layer, x, scale, shift),),
++    )
++
++    block = SimpleNamespace(heads=24, q_norm=norm(128), k_norm=norm(128))
++    q, k = [rand(1, tokens, 3072).half().requires_grad_() for _ in range(2)]
++    phase = rand(1, tokens, 64)
++    rope = torch.cat((phase.sin(), phase.cos()), -1)
++
++    def reference_qk():
++        return tuple(
++            model.rotate(layer(t.unflatten(-1, (24, 128))), rope).half()
++            for t, layer in ((q, block.q_norm), (k, block.k_norm))
++        )
++
++    # V only determines output dtype and layout; neither arm runs SDPA.
++    yield "qk_norm_rope", (q, k), reference_qk, lambda: ops.norm_rope(block, q, k, q, rope)[:2]
++
++    packed = rand(1, tokens, 16384).half().requires_grad_()
++    yield (
++        "situ", (packed,),
++        lambda: (model._situ(*packed.chunk(2, -1)),),
++        lambda: (ops.situ(packed),),
++    )
++
++
++def compare(inputs, reference, fused):
++    """Same upstream gradients for both arms. Fail on nonfinite data or excessive drift."""
++    expected = reference()
++    rng = torch.Generator(device=inputs[0].device).manual_seed(43)
++    dy = tuple(torch.randn(y.shape, device=y.device, generator=rng).to(y.dtype) for y in expected)
++    actual = fused()
++    metrics = {}
++    for key, got, want in (
++        ("output", actual, expected),
++        ("dx", torch.autograd.grad(actual, inputs, dy), torch.autograd.grad(expected, inputs, dy)),
++    ):
++        for idx, (a, b) in enumerate(zip(got, want, strict=True)):
++            if a.dtype != b.dtype or a.shape != b.shape:
++                raise AssertionError(f"{key}[{idx}]: shape or dtype changed")
++            delta = a.detach().float() - b.detach().float()
++            rel = (delta.norm() / b.detach().float().norm().clamp_min(1e-12)).item()
++            metrics[f"{key}{idx}"] = {"rel_l2": rel, "max_abs": delta.abs().max().item()}
++            if not rel <= 0.002:
++                raise AssertionError(f"{key}[{idx}]: relative L2 {rel} exceeds 0.002")
++    return metrics, dy
++
++
++def measure(fn, inputs, dy, groups=20, repeats=5):
++    def step():
++        torch.autograd.grad(fn(), inputs, dy)
++
++    for _ in range(5):
++        step()
++    torch.cuda.synchronize()
++    initial = torch.cuda.memory_allocated()
++    torch.cuda.reset_peak_memory_stats()
++    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
++    times = []
++    for _ in range(groups):
++        start.record()
++        for _ in range(repeats):
++            step()
++        end.record()
++        end.synchronize()
++        times.append(start.elapsed_time(end) / repeats)
++    return {
++        "median_ms": statistics.median(times),
++        "p95_ms": sorted(times)[math.ceil(0.95 * groups) - 1],
++        "peak_mib": (torch.cuda.max_memory_allocated() - initial) / 2**20,
++    }
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--tokens", type=int, default=1280)
++    parser.add_argument("--check-only", action="store_true")
++    parser.add_argument("--label")
++    parser.add_argument("--output-root")
++    args = parser.parse_args()
++    if args.tokens <= 0:
++        parser.error("--tokens must be positive")
++    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 5):
++        parser.error("requires an NVIDIA sm_75 GPU")
++    os.environ["MOSS_T4_OPS"] = "1"
++    device = torch.device("cuda", torch.cuda.current_device())
++    ops = model._t4_ops(torch.empty(1, 1, 3072, device=device), torch.float16)
++    if ops is None:
++        raise RuntimeError("MOSS sm_75 kernels unavailable; check Triton installation")
++    metrics = {}
++    for name, inputs, ref, fast in cases(ops, args.tokens, device):
++        errors, dy = compare(inputs, ref, fast)
++        result = {"errors": errors}
++        if not args.check_only:
++            result["eager"] = measure(ref, inputs, dy)
++            result["fused"] = measure(fast, inputs, dy)
++            result["speedup"] = result["eager"]["median_ms"] / result["fused"]["median_ms"]
++        print(name, result, flush=True)
++        metrics[name] = result
++    if not args.check_only:
++        run = make_run_dir("moss_t4", label=args.label, root=args.output_root)
++        print(write_result(run, script=__file__, args=args, metrics=metrics, device=device, label=args.label))
++
++
++if __name__ == "__main__":
++    main()
