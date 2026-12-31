@@ -139,20 +139,28 @@ became the default re-encodes on the next `cache` run unless that run passes
 
 ### Full-matrix LoKr and three-stage learning rates
 
-**Colab (中文)**: open the [LoKr notebook](../../notebooks/moss_colab_lokr.ipynb)
-on a native bf16 GPU. The [T4 notebook](../../notebooks/moss_colab_t4_v2.ipynb)
-defaults to fp16 compatibility; enable `LOKR_MODE` in §1 only on a native bf16 GPU.
-Set the dataset and a new run name in §2, then choose a recipe in §3. In §4 download
+**Colab (中文)**: all Colab notebooks target the **Tesla T4 (SM 7.5)** only. Open
+the [LoKr notebook](../../notebooks/moss_colab_lokr.ipynb) or the
+[Chinese edition](../../notebooks/moss_colab_t4_v2.ipynb) (defaults to regular training).
+Set the dataset and a new run name in §2, then choose a character or style recipe
+directly in §3 (`LOKR_RECIPE`). In §4 download
 missing weights, build the cache and select **选择试跑**. Run §5 to follow the trial
 in the foreground. For a full run, confirm the plan in §4, click **选择正式训练**
 and run §5 again. Trials stay local; full runs write to Drive. Each selection
 works once, so **Run all** only prepares the panel.
 
-These opt-in presets train the six projections of blocks 20–41 (132 linears). Both use
-AdamW, `factor = 16`, `full_matrix = true`, an INT8 DiT (`full`), bf16 blocks, stream and
-saved weights, fp32 adapter masters, gradient checkpointing and no training renders.
-Use a GPU with native bf16 (e.g. L4 or A100); T4 is fp16 only. These are starting
-recipes, not the measured LoRA runs above.
+Both presets train the six projections of blocks 20–41 (132 linears) with AdamW,
+`factor = 16`, `full_matrix = true`, an INT8 DiT (`full`), fp32 adapter masters,
+gradient checkpointing and no training renders. These are starting recipes.
+
+- **T4**: both notebooks verify and apply `notebooks/moss_t4.patch` and layer
+  `lokr_t4.toml` over the selected preset. They use fp16 block computation, an fp32
+  residual stream, dynamic loss scaling and PyTorch SDPA. Only the saved LoKr weights
+  use bf16. An overflow skips the optimizer update and holds the LR; the report records
+  `compute_dtype` and `skipped_updates`. Swap is automatic (`-1`) or manual (`0`–`20`).
+  If the trial runs out of VRAM, lower `LOKR_RESOLUTION` in §3 and rebuild the cache.
+- **Local CLI**: the commands below use the standalone presets with bf16 blocks and
+  residuals on a GPU with native bf16. The T4 overlay requires the notebook patch.
 
 | Config under `configs/moss/` | Epochs (peak + cosine + floor) | Peak LR | Save every |
 |---|---|---|---|
