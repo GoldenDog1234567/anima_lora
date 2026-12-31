@@ -139,6 +139,15 @@ became the default re-encodes on the next `cache` run unless that run passes
 
 ### Full-matrix LoKr and three-stage learning rates
 
+**Colab (中文)**: open the [LoKr notebook](../../notebooks/moss_colab_lokr.ipynb)
+on a native bf16 GPU. The [T4 notebook](../../notebooks/moss_colab_t4_v2.ipynb)
+defaults to fp16 compatibility; enable `LOKR_MODE` in §1 only on a native bf16 GPU.
+Set the dataset and a new run name in §2, then choose a recipe in §3. In §4 download
+missing weights, build the cache and select **选择试跑**. Run §5 to follow the trial
+in the foreground. For a full run, confirm the plan in §4, click **选择正式训练**
+and run §5 again. Trials stay local; full runs write to Drive. Each selection
+works once, so **Run all** only prepares the panel.
+
 These opt-in presets train the six projections of blocks 20–41 (132 linears). Both use
 AdamW, `factor = 16`, `full_matrix = true`, an INT8 DiT (`full`), bf16 blocks, stream and
 saved weights, fp32 adapter masters, gradient checkpointing and no training renders.
