@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 def sync(*, turing: bool, full: bool) -> None:
-    # The notebook's pinned patch forwards these exclusions through make sync.
+    # make sync forwards these exclusions to uv on the selected torch stack.
     # uv excludes individual distributions, not their transitive dependencies.
     skip = []
     if turing:

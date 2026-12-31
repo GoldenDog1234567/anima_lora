@@ -616,6 +616,17 @@ class TrainRequest(Request):
     cache: str = _f(
         "post_image_dataset/moss", "cache folder written by scripts/moss/cache.py"
     )
+    preload_limit_gb: float = _f(
+        16.0,
+        "preload samples into host RAM up to this many GiB (0 = stream from disk)",
+        advanced=True,
+    )
+    max_joint_tokens: int = _f(
+        0,
+        "cap image + reference + text tokens per training sample by keeping a "
+        "prefix of the cached text (0 = unlimited); never drops image tokens",
+        advanced=True,
+    )
     output: str = _f(
         "output/ckpt_moss/moss_lora.safetensors",
         "LoRA output path (a .json run report lands beside it)",
@@ -634,7 +645,7 @@ class TrainRequest(Request):
         None,
         f"LoRA alpha; scale = alpha / rank. Default {LORA_ALPHA:g} for lora (scale 4 "
         "at rank 32), = rank for lokr / loha. lokr ignores it "
-        "when the rank reaches half the larger factor's side and both factors are full",
+        "when both factors are full (full_matrix or a sufficiently high rank)",
     )
     mod_rank: int = _f(
         0,
@@ -652,6 +663,9 @@ class TrainRequest(Request):
         -1,
         "lokr only: cap on the small Kronecker factor's side (-1 = near-square "
         "split; LyCORIS's usual 4 / 8 / 16 give a larger full-rank w2)",
+    )
+    full_matrix: bool = _f(
+        False, "lokr only: keep both Kronecker factors full at any rank (scale 1)"
     )
     down_init: str = _f(
         "kaiming",
@@ -742,7 +756,15 @@ class TrainRequest(Request):
         choices=("adamw", "muon"),
         advanced=True,
     )
-    warmup_ratio: float = _f(0.05, "linear warmup, as a fraction of all steps")
+    warmup_ratio: float = _f(0.05, "linear warmup, as a fraction of all updates")
+    lr_stage_epochs: str = _f(
+        "",
+        "peak + cosine decay + floor in epochs, e.g. 18+10+8 (must sum to epochs); "
+        "warmup is part of the first stage. Empty: warmup then constant",
+    )
+    lr_min_ratio: float = _f(
+        0.1, "final LR / peak LR for lr_stage_epochs, in [0, 1]", advanced=True
+    )
     grad_accum: int = _f(
         1,
         "samples per optimizer update (gradient accumulation; samples keep their "

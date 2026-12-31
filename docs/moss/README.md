@@ -137,6 +137,48 @@ became the default re-encodes on the next `cache` run unless that run passes
 - **A LoRA trained on Base also works on SFT**: it removes most of SFT's glossy look and
   lands close to Base + LoRA.
 
+### Full-matrix LoKr and three-stage learning rates
+
+These opt-in presets train the six projections of blocks 20–41 (132 linears). Both use
+AdamW, `factor = 16`, `full_matrix = true`, an INT8 DiT (`full`), bf16 blocks, stream and
+saved weights, fp32 adapter masters, gradient checkpointing and no training renders.
+Use a GPU with native bf16 (e.g. L4 or A100); T4 is fp16 only. These are starting
+recipes, not the measured LoRA runs above.
+
+| Config under `configs/moss/` | Epochs (peak + cosine + floor) | Peak LR | Save every |
+|---|---|---|---|
+| `lokr_character.toml` | 36 (18 + 10 + 8) | 2e-4 | 2 epochs |
+| `lokr_style.toml` | 48 (24 + 12 + 12) | 6e-4 or `--lr 8e-4` | 3 epochs |
+
+```bash
+make daemon-run ARGS="--stall-timeout 900 scripts/moss/cache.py --config configs/moss/lokr_cache.toml --src image_dataset/my_set --out post_image_dataset/moss/my_set"
+make daemon-run ARGS="--stall-timeout 900 scripts/moss/train.py --config configs/moss/lokr_character.toml --cache post_image_dataset/moss/my_set"
+make daemon-run ARGS="--stall-timeout 900 scripts/moss/train.py --config configs/moss/lokr_style.toml --cache post_image_dataset/moss/my_set --lr 8e-4"
+```
+
+- `full_matrix` keeps **both** Kronecker factors (`lokr_w1`, `lokr_w2`) whole, even
+  at low rank. Scale is 1. Inference reads the setting from the file. For `--init_lora`
+  match the architecture, factor, rank, alpha and targets. Warm starts load weights only.
+- `lr_stage_epochs` takes three positive lengths adding up to `epochs`. One optimizer
+  keeps its state throughout; the noise draw does not change at the boundaries.
+  Following [KohakuMossTrainer](https://github.com/KohakuBlueleaf/KohakuMossTrainer/blob/78416a26f947ea075feb1c4d48db5f069d515c02/src/kohakumoss/training/optim/schedule.py)'s
+  AnySchedule composer convention, each stage includes its start and excludes its end.
+  For cumulative epoch E the boundary is `ceil(E × samples / grad_accum)` updates.
+  The cosine starts at the peak and reaches `lr × lr_min_ratio` (default 10%) at
+  the first update of stage three. Optional `warmup_ratio` ramps from zero within
+  stage one as a fraction of all planned updates (presets: 0). Without stages, the
+  original linear warmup then constant LR still applies.
+- For a short trial add `--max_steps 4 --save_every_epochs 0 --output output/ckpt_moss/trial.safetensors`.
+  Keep `epochs`: the cap counts samples and takes a prefix of the full LR curve.
+  The JSON report includes `lr_stage_ends`, `optimizer_updates` and the LR used per step.
+- `lokr_cache.toml` uses `text`, the INT8 encoder, `sure`, up to 4096 text tokens
+  and a 1024² area target at native aspect. Training keeps the cached text prefix
+  that fits `max_joint_tokens` after all image and reference tokens: at 1024²,
+  `6144 − 64 × 64 = 2048` text rows without a reference. It never rewrites the cache.
+  See `joint_tokens_max` and `text_truncated_samples` in the report. The default cap
+  of 0 disables trimming. `preload_limit_gb = 0` streams samples from disk to save
+  host RAM (default for other recipes: preload up to 16 GiB).
+
 ## Captions
 
 Anima-style tag captions train and prompt fine (MOSS was trained on natural language; long

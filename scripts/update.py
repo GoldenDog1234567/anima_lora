@@ -787,9 +787,11 @@ def _apply(
     return 0
 
 
-def sync(detect: bool = True) -> int:
+def sync(detect: bool = True, *, skip_packages: tuple[str, ...] = ()) -> int:
     """Run `uv sync` with the saved (or detected) torch stack / Windows backend."""
     sync_command, backend = _uv_sync_command(detect)
+    for package in skip_packages:
+        sync_command.extend(["--no-install-package", package])
     print(f"\nrunning {' '.join(sync_command)} …")
     try:
         subprocess.run(sync_command, cwd=ROOT, check=True)
@@ -836,6 +838,12 @@ def main() -> int:
         help="Only run `uv sync` with the saved or detected torch stack (`make sync`)",
     )
     ap.add_argument(
+        "--no-install-package",
+        action="append",
+        default=[],
+        help="With --sync-only, skip an optional package from the locked environment",
+    )
+    ap.add_argument(
         "-y",
         "--yes",
         action="store_true",
@@ -848,10 +856,12 @@ def main() -> int:
         "used by the bootstrap installer. Records --version, else resolves latest tag.",
     )
     args = ap.parse_args()
+    if args.no_install_package and not args.sync_only:
+        ap.error("--no-install-package requires --sync-only")
     if args.seed_manifest:
         return seed_manifest(args.version)
     if args.sync_only:
-        return sync()
+        return sync(skip_packages=tuple(args.no_install_package))
     return update(
         version=args.version,
         dry_run=args.dry_run,

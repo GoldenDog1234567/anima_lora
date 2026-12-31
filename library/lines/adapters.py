@@ -265,15 +265,27 @@ class LoKrAdapter(nn.Module):
 
     fp16_base = False
 
-    def __init__(self, base: nn.Linear, rank, alpha, factor, dtype):
+    def __init__(
+        self, base: nn.Linear, rank, alpha, factor, dtype, *, full_matrix=False
+    ):
         super().__init__()
         from lycoris.functional import lokr
+        from lycoris.kernels.dispatch import resolve_backend
+
+        # Even an explicit torch backend probes installed kernels on first use.
+        # Do that here: importlib.find_spec breaks a compiled block's graph.
+        resolve_backend("torch")
 
         # tucker=False: weight_gen's default inits a conv-only t2 that a
         # Linear never allocates (None).
+        # LyCORIS 4.0.0's Linear branch ignores full_matrix and tests only the
+        # rank. Either side of w2 is bounded by the original linear's width.
+        init_rank = max(base.weight.shape) if full_matrix else rank
         w1, _w1a, _w1b, w2, w2a, w2b, _t = lokr.weight_gen(
-            base.weight, rank, tucker=False, factor=factor
+            base.weight, init_rank, tucker=False, factor=factor, full_matrix=full_matrix
         )
+        if full_matrix and w2 is None:
+            raise RuntimeError("LoKr full_matrix requires an unfactorized w2")
         self.lokr_w1 = nn.Parameter(w1.to(dtype))
         if w2 is not None:
             self.lokr_w2 = nn.Parameter(w2.to(dtype))
@@ -390,6 +402,7 @@ class LoRANetwork(nn.Module):
         svd_slice_count: int = 0,
         svd_drop_loud: int = 0,
         rank_pattern: dict[str, tuple[int, float]] | None = None,
+        full_matrix: bool = False,
     ):
         super().__init__()
         if down_init not in DOWN_INITS:
@@ -398,6 +411,8 @@ class LoRANetwork(nn.Module):
             )
         if algo not in ALGOS:
             raise ValueError(f"algo must be one of {ALGOS}, not {algo!r}")
+        if full_matrix and algo != "lokr":
+            raise ValueError("full_matrix requires algo='lokr'")
         if down_init == "weight_svd_nodc" and channel_mean is None:
             raise ValueError("down_init='weight_svd_nodc' needs channel_mean")
         if svd_slice < 0 or svd_slice_count < 0:
@@ -426,6 +441,7 @@ class LoRANetwork(nn.Module):
         pattern = re.compile(targets)
         self.algo = algo
         self.factor = factor
+        self.full_matrix = full_matrix
         self.rank = rank
         self.alpha = float(rank if alpha is None else alpha)
         self.targets = targets
@@ -468,7 +484,9 @@ class LoRANetwork(nn.Module):
     def _build(self, name, module, rank, alpha, dtype, channel_stats, channel_mean):
         algo, down_init = self.algo, self.down_init
         if algo == "lokr":
-            adapter = LoKrAdapter(module, rank, alpha, self.factor, dtype)
+            adapter = LoKrAdapter(
+                module, rank, alpha, self.factor, dtype, full_matrix=self.full_matrix
+            )
         elif algo == "loha":
             adapter = LoHaAdapter(module, rank, alpha, dtype)
         else:
@@ -563,6 +581,8 @@ class LoRANetwork(nn.Module):
                 meta["svd_drop_loud"] = str(self.svd_drop_loud)
         if self.algo == "lokr":
             meta["factor"] = str(self.factor)
+            if self.full_matrix:
+                meta["full_matrix"] = "1"
         meta.update({k: str(v) for k, v in extra.items()})
         return meta
 
@@ -625,6 +645,7 @@ class LoRANetwork(nn.Module):
             dtype=dtype or SAVED_DTYPES.get(meta.get("lora_dtype", ""), torch.float32),
             algo=meta.get("algo", "lora"),
             factor=int(meta.get("factor", -1)),
+            full_matrix=meta.get("full_matrix") == "1",
             rank_pattern=json.loads(meta.get("rank_pattern", "{}")),
             **cls._meta_kwargs(meta),
         )

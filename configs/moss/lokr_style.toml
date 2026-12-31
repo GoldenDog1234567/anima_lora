@@ -1,0 +1,27 @@
+# Style: add --lr 8e-4 for the higher peak. Same cache as the character recipe.
+output = "output/ckpt_moss/lokr_style.safetensors"
+algo = "lokr"
+factor = 16
+full_matrix = true
+rank = 16
+targets = 'layers\.(?:[23][0-9]|4[01])\.proj\.(q|k|v|o|ffn_up_gate|ffn_down)'
+optimizer = "adamw"
+epochs = 48
+lr_stage_epochs = "24+12+12"
+lr = 6e-4
+lr_min_ratio = 0.1
+warmup_ratio = 0.0
+save_every_epochs = 3
+sample_every_epochs = 0
+sample_at_first = false
+max_joint_tokens = 6144
+preload_limit_gb = 0.0
+int8 = "full"
+stream = "bf16"
+block_dtype = "bf16"
+lora_dtype = "bf16"
+blocks_to_swap = -1
+swap_h2d_only = false
+grad_checkpointing = true
+int8_save = false
+fit_report = true

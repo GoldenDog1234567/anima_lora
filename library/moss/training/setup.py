@@ -24,12 +24,16 @@ from library.moss.training.ema import ema_decay
 from library.moss.training.losses import edit_region, tone_projection
 from library.moss.training.muon import BatchedMuon
 
-PRELOAD_LIMIT_GB = 16  # above this the samples are read from disk each step
 
-
-def preload(samples: list[Sample], use_plain: bool) -> Callable:
+def preload(
+    samples: list[Sample],
+    use_plain: bool,
+    limit_gb: float = TrainRequest.preload_limit_gb,
+) -> Callable:
     """``get(sample) → (latent, embeds, plain or None, ref or None)`` on CPU, resident
-    up to ``PRELOAD_LIMIT_GB`` and read from disk per call above it."""
+    up to ``limit_gb`` and read from disk per call above it."""
+    if not math.isfinite(limit_gb) or limit_gb < 0:
+        raise ValueError("preload_limit_gb must be finite and non-negative")
 
     def fetch(s):
         latent, embeds = s.load()
@@ -43,11 +47,11 @@ def preload(samples: list[Sample], use_plain: bool) -> Callable:
         + (s.n_img + s.n_ref) * 512
         for s in samples
     )
-    if preload_bytes <= PRELOAD_LIMIT_GB * 1024**3:
+    if preload_bytes <= limit_gb * 1024**3:
         resident = {s.stem: fetch(s) for s in samples}
         return lambda s: resident[s.stem]
     print(
-        f"data ~{preload_bytes / 1024**3:.0f} GB > {PRELOAD_LIMIT_GB} GB: "
+        f"data ~{preload_bytes / 1024**3:.2f} GiB > {limit_gb:g} GiB: "
         "read from disk each step",
         flush=True,
     )
@@ -239,6 +243,9 @@ def clause_offsets(
                 req.clause_header,
             )
             if hw is not None:
+                if req.max_joint_tokens:
+                    # Tokenization sees the original caption; training sees its prefix.
+                    hw = hw[: s.n_text]
                 out[s.stem, kind] = hw
                 rows += int(hw.any(1).sum()) if kind == "full" else 0
             if centres and kind == "full":
@@ -348,6 +355,12 @@ def load_init_lora(req: TrainRequest, network) -> None:
             f"init_lora {path}: keys differ (file only {sorted(file_only)[:4]}, "
             f"run only {sorted(run_only - fresh)[:4]})"
         )
+    for key, value in state.items():
+        if value.shape != own[key].shape:
+            raise SystemExit(
+                f"init_lora {path}: {key} shape {tuple(value.shape)} differs from "
+                f"{tuple(own[key].shape)}; check rank and factor"
+            )
     if fresh:
         print(
             f"init_lora: {path.name} has no modulation adapter; mod_rank's adapter keeps "
@@ -381,7 +394,7 @@ def adapter_detail(req: TrainRequest, network) -> str:
             if req.svd_drop_loud
             else ""
         ),
-        "lokr": f"factor {req.factor}",
+        "lokr": f"factor {req.factor}" + (", full matrix" if req.full_matrix else ""),
         "loha": "hadamard",
     }[req.algo]
     for pat, (r, a) in network.rank_pattern.items():
@@ -490,6 +503,14 @@ def run_metadata(
     }
     if req.grad_accum > 1:
         meta["grad_accum"] = req.grad_accum
+    if req.lr_stage_epochs:
+        meta.update(
+            lr_stage_epochs=req.lr_stage_epochs,
+            lr_min_ratio=req.lr_min_ratio,
+            warmup_ratio=req.warmup_ratio,
+        )
+    if req.max_joint_tokens:
+        meta["max_joint_tokens"] = req.max_joint_tokens
     meta["optimizer"] = optimizer
     if req.stream != "bf16":
         meta["stream"] = req.stream

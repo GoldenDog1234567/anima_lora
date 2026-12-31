@@ -1,0 +1,6 @@
+# Shared by both LoKr recipes. The trainer applies the joint budget per sample.
+resolution = 1024
+max_text_tokens = 4096
+text_encoder = "int8"
+caption_format = "text"
+prompt_tail = "sure"

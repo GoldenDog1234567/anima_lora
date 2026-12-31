@@ -11,7 +11,7 @@ else on one of the TE file's caption variants (``embeds_v{k}``) with probability
 ``caption_variant_rate``, then on the empty prompt with ``caption_dropout``
 (``choose_embeds``). Each of the three draws has its own RNG, so the shuffle and
 σ sequence match a run with none of them. Samples stay in RAM up to
-``PRELOAD_LIMIT_GB``; a larger set is read from disk each step (variants always are).
+``preload_limit_gb``; a larger set is read from disk each step (variants always are).
 With ``--fit_report``, step 1 is the largest sample with its longest caption (full,
 plain or a variant) and no dropout, so the report bounds the worst case.
 
@@ -74,6 +74,7 @@ from library.moss.lora import LoRANetwork, load_channel_stats
 from library.moss.requests import LORA_ALPHA, TrainRequest
 from library.moss.training import setup
 from library.moss.training.holes import HoleSampler
+from library.moss.training.schedule import lr_plan
 from library.moss.training.data import (  # noqa: F401  (this module is their import path)
     EMPTY_PROMPT_PATH,
     NEG_SUFFIX,
@@ -286,6 +287,22 @@ def train(
     # Read on each backward call, so it applies under compile too; other wheels ignore it.
     os.environ.setdefault("FLASH_ATTN_FP16ACC_DQ_SHIFT", "-2")
     req = settle_block_dtype(req)
+    schedule = lr_plan(req, len(samples))
+    if req.full_matrix and req.algo != "lokr":
+        raise ValueError("full_matrix requires algo='lokr'")
+    truncated = 0
+    if req.max_joint_tokens:
+        empty_length = 0 if empty is None else len(empty)
+        bounded = [
+            s.with_token_budget(req.max_joint_tokens, empty_length) for s in samples
+        ]
+        truncated = sum(a.n_text > b.n_text for a, b in zip(samples, bounded))
+        samples = bounded
+        print(
+            f"max_joint_tokens {req.max_joint_tokens}: text shortened on "
+            f"{truncated}/{len(samples)} samples; cache unchanged",
+            flush=True,
+        )
     if req.int8 != "off":
         from library.moss.dit_int8 import base as dit_int8
 
@@ -317,7 +334,6 @@ def train(
             f"{ref_tok[0]}-{ref_tok[-1]} tokens",
             flush=True,
         )
-    joint = max(s.n_img + s.n_ref + s.n_text for s in samples)
     use_plain = req.plain_caption_rate > 0
     n_plain = sum(s.load_plain is not None for s in samples) if use_plain else 0
     if n_plain:
@@ -327,7 +343,7 @@ def train(
             flush=True,
         )
 
-    get = setup.preload(samples, use_plain)
+    get = setup.preload(samples, use_plain, req.preload_limit_gb)
     regions, region_end = setup.edit_regions(req, samples, get)
     rests, tone_proj, tone_proj_b = setup.tone_setup(req, samples, get, device)
     holes = None
@@ -371,6 +387,16 @@ def train(
     if req.up_init != "zero" and req.algo != "lora":
         raise SystemExit(f"up_init {req.up_init} sets a LoRA's up; {req.algo} has none")
     negs = setup.load_negs(req, samples)
+
+    def longest(s):
+        n = s.n_text if empty is None else max(s.n_text, len(empty))
+        for pos, neg in negs.get(s.stem, {}).values():
+            n = max(n, len(pos), len(neg))
+        return n
+
+    joint = max(s.n_img + s.n_ref + longest(s) for s in samples)
+    if req.max_joint_tokens and joint > req.max_joint_tokens:
+        raise ValueError("preserve_weight sidecar exceeds max_joint_tokens")
     teachers = None
     if req.distill != "off":
         from library.moss.distill import Teachers
@@ -400,6 +426,9 @@ def train(
             )
         teachers = Teachers(samples)
         joint_t = max(s.n_img + s.n_ref + teachers.longest(s.stem) for s in samples)
+        if req.max_joint_tokens and joint_t > req.max_joint_tokens:
+            raise ValueError("distillation teacher exceeds max_joint_tokens")
+        joint = max(joint, joint_t)
         print(
             f"distill {req.distill}: teacher text "
             f"{min(teachers.shortest(s.stem) for s in samples)}-"
@@ -455,6 +484,7 @@ def train(
         down_init=req.down_init,
         algo=req.algo,
         factor=req.factor,
+        full_matrix=req.full_matrix,
         channel_stats=load_channel_stats(resolve_under_home(req.channel_stats))
         if req.algo == "lora" and req.svd_drop_loud
         else None,
@@ -507,15 +537,13 @@ def train(
             return n if empty is None else min(n, len(empty))
 
         seq_range = (min(s.n_img + s.n_ref + shortest(s) for s in samples), joint)
-        if teachers is not None:
-            seq_range = (seq_range[0], max(joint, joint_t))
         ref_range = None
         if req.ref_adapters == "kv":
             refs = [s.n_ref for s in samples]
             ref_range = (min(refs), max(refs))
             seq_range = (
                 min(s.n_img + shortest(s) for s in samples),
-                max(s.n_img + s.n_text for s in samples),
+                max(s.n_img + longest(s) for s in samples),
             )
             if teachers is not None:
                 # the teacher's main axis: the image and its longer text (no reference)
@@ -598,17 +626,15 @@ def train(
         from library.moss.distill import ExtraTerm
 
         extra = ExtraTerm(req.distill_extra_sigma, req.seed, device)
-    total = req.epochs * len(samples)
-    if req.max_steps:
-        total = min(total, req.max_steps) if req.epochs else req.max_steps
-    if req.grad_accum < 1:
-        raise SystemExit(f"grad_accum must be >= 1, got {req.grad_accum}")
+    total, updates, warmup = schedule.steps, schedule.updates, schedule.warmup
     accum = req.grad_accum
-    updates = math.ceil(total / accum)
-    warmup = max(1, int(updates * req.warmup_ratio))
-    lr_sched = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lambda update: min(1.0, (update + 1) / warmup)
-    )
+    lr_sched = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule.factor)
+    if schedule.stage_ends:
+        print(
+            f"LR {req.lr_stage_epochs} epochs: peak {req.lr:g} → cosine → "
+            f"floor {req.lr * schedule.min_ratio:g}; cumulative updates {schedule.stage_ends}",
+            flush=True,
+        )
     epochs = math.ceil(total / len(samples))
     print(
         f"{total} steps ({epochs} epochs x {len(samples)}), "
@@ -931,6 +957,7 @@ def train(
                         x_scale=scale,
                     )
                 step += 1
+                step_lr = lr_sched.get_last_lr()[0]
                 updated = step % accum == 0 or step == total
                 if updated:
                     grad_norm = torch.nn.utils.clip_grad_norm_(
@@ -954,7 +981,7 @@ def train(
                         "loss": value,
                         "loss_epoch": sum(losses) / len(losses),
                         "sigma": sigma,
-                        "lr": lr_sched.get_last_lr()[0],
+                        "lr": step_lr,
                     }
                     | ({"grad_norm": grad_norm} if updated else {})
                     | ({"repa": aligns[-1]} if align is not None else {})
@@ -963,7 +990,7 @@ def train(
                     epoch=epoch + 1,
                 )
                 losses_all.append(
-                    {"step": step, "loss": value, "sigma": sigma}
+                    {"step": step, "loss": value, "sigma": sigma, "lr": step_lr}
                     | ({"repa": aligns[-1]} if align is not None else {})
                     | {f"loss_{k}": v for k, v in parts.items()}
                 )
@@ -1026,6 +1053,10 @@ def train(
             "request": {k: getattr(req, k) for k in req.__dataclass_fields__},
             "fit": fit,
             "steps": step,
+            "optimizer_updates": n_updates,
+            "lr_stage_ends": schedule.stage_ends,
+            "joint_tokens_max": joint,
+            "text_truncated_samples": truncated,
             "plain_steps": kinds["plain"],
             "variant_steps": kinds["variant"],
             "dropout_steps": kinds["empty"],

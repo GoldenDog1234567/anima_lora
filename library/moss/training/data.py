@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -37,6 +37,41 @@ class Sample:
     latent_hw: tuple[int, int] | None = None  # (h, w) latent tokens, from the file name
     n_text_min: int = 0  # the shortest text it can train on; 0 = n_text
     te_path: Path | None = None  # its captions (metadata) and the neg sidecar beside it
+
+    def with_token_budget(self, budget: int, empty_length: int = 0) -> Sample:
+        """Keep the causal TE prefix that fits after image and reference tokens.
+
+        Limit the loaders as well as the advertised lengths, so fit reporting,
+        compilation, preloading and every caption choice see the same bound.
+        """
+        available = budget - self.n_img - self.n_ref
+        if available < max(1, empty_length):
+            raise ValueError(
+                f"{self.stem}: max_joint_tokens={budget} leaves {available} text tokens "
+                f"after {self.n_img} image + {self.n_ref} reference; lower resolution "
+                "or raise the budget"
+            )
+        if self.n_text <= available:
+            return self
+
+        def prefix(x):
+            # A slice alone would retain the entire storage in the preload cache.
+            return x[:available].clone() if len(x) > available else x
+
+        def load():
+            latent, text = self.load()
+            return latent, prefix(text)
+
+        return replace(
+            self,
+            n_text=available,
+            n_text_min=min(self.n_text_min, available),
+            load=load,
+            load_plain=(lambda: prefix(self.load_plain())) if self.load_plain else None,
+            load_variant=(lambda k: prefix(self.load_variant(k)))
+            if self.load_variant
+            else None,
+        )
 
 
 def samples_from_cache(cache_dir: Path) -> list[Sample]:
